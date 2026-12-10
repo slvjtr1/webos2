@@ -1,0 +1,33 @@
+{
+  "paging": {
+    "page": 1,
+    "count": 1,
+    "maxPage": 1,
+    "itemsTotal": 1
+  },
+  "packages": [
+    {
+      "id": "tv.stremioorigin.app",
+      "title": "Stremio Origin",
+      "iconUri": "https://slvjtr1.github.io/webos2/icon.png",
+      "pool": "main",
+      "manifestUrl": "https://slvjtr1.github.io/webos2/api/apps/tv.stremioorigin.app/manifest.json",
+      "shortDescription": "A native Stremio addon app in C with true 4K priority and noise/grain removal. Unofficial.",
+      "fullDescriptionUrl": "api/apps/tv.stremioorigin.app/full_description.html",
+      "manifest": {
+        "id": "tv.stremioorigin.app",
+        "version": "2.3.1",
+        "type": "native",
+        "title": "Stremio Origin",
+        "appDescription": "A native app for Stremio addons, written in C. You bring the account and addons; it ships empty. 28 languages. Unofficial.",
+        "iconUri": "https://slvjtr1.github.io/webos2/icon.png",
+        "sourceUrl": "https://github.com/slvjtr1/webos2",
+        "rootRequired": false,
+        "ipkUrl": "https://slvjtr1.github.io/webos2/tv.stremioorigin.app_2.3.1_arm.ipk",
+        "ipkHash": {
+          "sha256": "97884b17548ff7536c2a27707d61f114e4aa6fa1979847d3c755cf372302c8f0"
+        }
+      }
+    }
+  ]
+}
