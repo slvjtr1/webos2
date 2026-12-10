@@ -58,14 +58,17 @@ static void make_token(void) {
 static void take_strings(void) {
   pthread_mutex_lock(&mu);
   snprintf(str.lang, sizeof str.lang, "%s", i18n_lang()); str.rtl = i18n_rtl();
-  for (int i = 0; i < NPK; i++) { free(str.t[i]); const char *v = T(PK[i]); size_t n = strlen(v); if (n > 300 * 4) n = 300 * 4; str.t[i] = malloc(n + 1); memcpy(str.t[i], v, n); str.t[i][n] = 0; }
+  for (int i = 0; i < NPK; i++) { free(str.t[i]); const char *v = T(PK[i]); size_t n = strlen(v); if (n > 300 * 4) n = 300 * 4; str.t[i] = malloc(n + 1); if (str.t[i]) { memcpy(str.t[i], v, n); str.t[i][n] = 0; } }
   pthread_mutex_unlock(&mu);
 }
 static const char *pt(const char *k) { for (int i = 0; i < NPK; i++) if (!strcmp(PK[i], k)) return str.t[i] && *str.t[i] ? str.t[i] : k; return k; }
 
 /* ---- a growing text buffer ---------------------------------------------------------------------- */
 typedef struct { char *p; size_t n, cap; } Buf;
-static void b_put(Buf *b, const char *s, size_t n) { if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->p = realloc(b->p, b->cap); } memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0; }
+static void b_put(Buf *b, const char *s, size_t n) {
+  if (b->n + n + 1 > b->cap) { size_t nc = (b->n + n + 1) * 2; char *np = realloc(b->p, nc); if (!np) return; b->p = np; b->cap = nc; }
+  memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+}
 static void b_s(Buf *b, const char *s) { b_put(b, s, strlen(s)); }
 static void hx(Buf *b, const char *s) { /* HTML text and attributes */
   for (; *s; s++) { switch (*s) { case '&': b_s(b, "&amp;"); break; case '<': b_s(b, "&lt;"); break; case '>': b_s(b, "&gt;"); break; case '"': b_s(b, "&quot;"); break; default: b_put(b, s, 1); } } }

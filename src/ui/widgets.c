@@ -22,9 +22,17 @@
 static char markId[SB_ID]; static double markAt; /* the title just marked as watched: its badge pops in (card_mark_pop) */
 
 void glass_rrect(float x, float y, float w, float h, float r, uint32_t base, float sheenTop, float sheenBottom, float edge) {
+  float ba = ((base >> 24) & 255) / 255.0f;
   gfx_rrect(x, y, w, h, r, base);
+  if (ba > 0.05f) {
+    gfx_rrect(x, y, w, h, r, acc_a(0.03f * ba));
+    gfx_rrect_v(x, y + h * 0.55f, w, h * 0.45f, r, BLACK_A(0), BLACK_A((int)(24 * ba)));
+  }
   if (sheenTop > 0 || sheenBottom > 0) gfx_rrect_v(x, y, w, h, r, WHITE_A((int)(sheenTop * 255 + 0.5f)), WHITE_A((int)(sheenBottom * 255 + 0.5f)));
-  if (edge > 0) gfx_ring(x, y, w, h, r, 1, WHITE_A((int)(edge * 255 + 0.5f)));
+  if (edge > 0) {
+    gfx_ring(x, y, w, h, r, 1, WHITE_A((int)(edge * 255 + 0.5f)));
+    if (r >= 4 && w > 24 && h > 24) gfx_ring(x + 1, y + 1, w - 2, h - 2, r - 1, 1, WHITE_A((int)(edge * 90 + 0.5f)));
+  }
 }
 
 /* ---- the meta line ---- */

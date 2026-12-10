@@ -35,7 +35,11 @@ static char tvId[40], mac[24], code[8]; static int codeFor = -1, wrong; static d
 static double mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 #include "core/sbrand.h"
 static int rnd(unsigned char *b, int n) { return sb_random(b, (size_t)n); } /* (the system's source only: without it no id, token or pairing code is made) */
-static void hex(const unsigned char *b, int n, char *out) { for (int i = 0; i < n; i++) sprintf(out + 2 * i, "%02x", b[i]); }
+static void hex(const unsigned char *b, int n, char *out, size_t cap) {
+  static const char H[] = "0123456789abcdef"; size_t o = 0;
+  for (int i = 0; i < n && o + 2 < cap; i++) { out[o++] = H[b[i] >> 4]; out[o++] = H[b[i] & 15]; }
+  if (cap) out[o] = 0;
+}
 static void nonblock(int fd) { int fl = fcntl(fd, F_GETFL, 0); fcntl(fd, F_SETFL, fl | O_NONBLOCK); }
 
 /* ---- SHA-1 and base64, for the WebSocket handshake only ---- */
@@ -65,7 +69,7 @@ static void b64(const unsigned char *in, int n, char *out) {
 /* ---- the TV's id, its MAC (for waking it), the phones' tokens ---- */
 static void ids(void) {
   const char *id = H.get("castId", ""); if (strlen(id) == 36) snprintf(tvId, sizeof tvId, "%s", id);
-  else { unsigned char b[16]; char x[33]; if (!rnd(b, 16)) return; b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; hex(b, 16, x);
+  else { unsigned char b[16]; char x[33]; if (!rnd(b, 16)) return; b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; hex(b, 16, x, sizeof x);
     snprintf(tvId, sizeof tvId, "%.8s-%.4s-%.4s-%.4s-%.12s", x, x + 8, x + 12, x + 16, x + 20); H.set("castId", tvId); }
   mac[0] = 0; struct ifaddrs *ifs = NULL; if (getifaddrs(&ifs) != 0) return;
   for (struct ifaddrs *i = ifs; i; i = i->ifa_next) { if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || (i->ifa_flags & IFF_LOOPBACK) || !(i->ifa_flags & IFF_UP)) continue;
@@ -80,7 +84,7 @@ static int token_ok(const char *t) {
   return 0;
 }
 static void token_new(char out[33]) {
-  unsigned char b[16]; if (!rnd(b, 16)) { out[0] = 0; return; } hex(b, 16, out);
+  unsigned char b[16]; if (!rnd(b, 16)) { out[0] = 0; return; } hex(b, 16, out, 33);
   const char *l = H.get("castTokens", ""); char nl[MAXTOK * 33 + 8]; snprintf(nl, sizeof nl, "%s", out);
   int n = 1; for (const char *p = l; *p && n < MAXTOK; ) { size_t k = strcspn(p, ","); if (k == 32) { size_t at = strlen(nl); snprintf(nl + at, sizeof nl - at, ",%.32s", p); n++; } p += k; if (*p == ',') p++; } /* newest first, the oldest let go */
   H.set("castTokens", nl);

@@ -52,12 +52,13 @@ void sglass_bake(SGlass *g, float x, float y, float w, float h) {
   gfx_target_begin(&g->t, SHEET);
   if (ns == 3) gfx_image(s[1].tex, 0, 0, SB_W, LH, 0, WHITE_A((int)(255 * alpha)), 0, 1, 1, 0);
   /* a dark neutral tint, the accent faint at the edges, a light sheen at the top */
-  gfx_rect(0, 0, SB_W, LH, RGBA(18, 16, 24, 112)); /* (a little lighter than before: more of the page's colour comes through the finer glass) */
+  gfx_rect(0, 0, SB_W, LH, RGBA(16, 14, 24, 100)); /* refined frosted base allowing backdrop glow through cleanly */
   /* the page's radial accent (0 in the middle, .03 at 60%, .11 at its rim beyond the corners) as four edge bands */
   float ex = SB_W * 0.3f, ey = LH * 0.3f;
-  gfx_rrect_h(0, 0, ex, LH, 0, acc_a(0.05f), acc_a(0)); gfx_rrect_h(SB_W - ex, 0, ex, LH, 0, acc_a(0), acc_a(0.05f));
-  gfx_rrect_v(0, 0, SB_W, ey, 0, acc_a(0.045f), acc_a(0)); gfx_rrect_v(0, LH - ey, SB_W, ey, 0, acc_a(0), acc_a(0.045f));
-  gfx_rrect_v(0, 0, SB_W, LH * 0.35f, 0, WHITE_A(15), WHITE_A(0));
+  gfx_rrect_h(0, 0, ex, LH, 0, acc_a(0.06f), acc_a(0)); gfx_rrect_h(SB_W - ex, 0, ex, LH, 0, acc_a(0), acc_a(0.06f));
+  gfx_rrect_v(0, 0, SB_W, ey, 0, acc_a(0.05f), acc_a(0)); gfx_rrect_v(0, LH - ey, SB_W, ey, 0, acc_a(0), acc_a(0.05f));
+  gfx_rrect_v(0, 0, SB_W, LH * 0.32f, 0, WHITE_A(22), WHITE_A(0));
+  gfx_rrect_v(0, LH * 0.72f, SB_W, LH * 0.28f, 0, BLACK_A(0), BLACK_A(28));
   /* a fine grain over it all (as frosted glass has): it also breaks the bands a smooth dark gradient shows on a TV panel */
   { GLuint nt = grain_tex(); float ts = 128.0f * SB_W / FW; /* one texel of noise per texel of glass */
     for (float ty = 0; ty < LH; ty += ts) for (float tx = 0; tx < SB_W; tx += ts) { gfx_alpha_tex(nt, tx, ty, ts, ts, WHITE_A(5)); gfx_alpha_tex_uv(nt, tx, ty, ts, ts, BLACK_A(6), 1, 1, 0, 0); } }
@@ -69,11 +70,11 @@ void sglass_tick(SGlass *g, float dt) { tween_tick(&g->a, dt); }
 void sglass_draw_in(const SGlass *g, float bx, float by, float bw, float bh, float x, float y, float w, float h, float r) { /* the part of a larger bake the sheet covers now */
   if (!(g->ok && g->a.v >= 0.999f && gfx_opacity_now() >= 0.999f)) gfx_rrect(x, y, w, h, r, SHEET);
   if (g->ok && g->a.v > 0.001f && bw > 0 && bh > 0) gfx_image(g->t.tex, x, y, w, h, r, WHITE_A((int)(255 * g->a.v + 0.5f)), (x - bx) / bw, 1 - (y - by) / bh, (x + w - bx) / bw, 1 - (y + h - by) / bh);
-  if (r > 0) { gfx_clip_push(x, y, w, r + 6); gfx_ring(x, y, w, h, r, 1.2f, WHITE_A(38)); gfx_clip_pop(); } }
+  if (r > 0) { gfx_ring(x, y, w, h, r, 1, WHITE_A(16)); gfx_clip_push(x, y, w, r + 6); gfx_ring(x, y, w, h, r, 1.3f, WHITE_A(48)); gfx_clip_pop(); } }
 void sglass_draw(const SGlass *g, float x, float y, float w, float h, float r) {
   if (!(g->ok && g->a.v >= 0.999f && gfx_opacity_now() >= 0.999f)) gfx_rrect(x, y, w, h, r, SHEET); /* (under the glass once it is fully in: hidden) */
   if (g->ok && g->a.v > 0.001f) gfx_image(g->t.tex, x, y, w, h, r, WHITE_A((int)(255 * g->a.v + 0.5f)), 0, 1, 1, 0);
-  if (r > 0) { gfx_clip_push(x, y, w, r + 6); gfx_ring(x, y, w, h, r, 1.2f, WHITE_A(38)); gfx_clip_pop(); } /* light catching its top edge */
+  if (r > 0) { gfx_ring(x, y, w, h, r, 1, WHITE_A(16)); gfx_clip_push(x, y, w, r + 6); gfx_ring(x, y, w, h, r, 1.3f, WHITE_A(48)); gfx_clip_pop(); } /* light catching its top edge */
 }
 
 /* ---- liquid glass, drawn: the shell that every pill and button of the bar and the player share (the picture behind
@@ -89,10 +90,10 @@ void lglass_shell(float x, float y, float w, float h, float r, uint32_t body, fl
   if (k <= 0.004f) return;
   gfx_shadow(x, y + h * 0.18f, w, h, r, fminf(h * 0.6f, 40), BLACK_A((int)(70 * fminf(k, 1))));
   if (body >> 24) gfx_rrect(x, y, w, h, r, col_alpha(body, fminf(k, 1)));
-  gfx_rrect(x, y, w, h, r, acc_a(0.07f * fminf(k, 1.4f))); /* the accent's tint */
-  gfx_rrect_v(x, y, w, h, r, WHITE_A((int)(fminf(30 * k, 70))), WHITE_A(0)); /* the sheen from the top */
-  gfx_ring(x, y, w, h, r, fminf(h * 0.12f, 5), RGBA(176, 128, 255, (int)(fminf(16 * k, 28)))); /* the edge bending the light violet, as the liquid glass's does */
-  gfx_ring(x, y, w, h, r, 1, WHITE_A((int)(fminf(36 * k, 90))));
+  gfx_rrect(x, y, w, h, r, acc_a(0.085f * fminf(k, 1.4f))); /* the accent's tint */
+  gfx_rrect_v(x, y, w, h, r, WHITE_A((int)(fminf(34 * k, 74))), WHITE_A(0)); /* the sheen from the top */
+  gfx_ring(x, y, w, h, r, fminf(h * 0.12f, 5), RGBA(182, 138, 255, (int)(fminf(18 * k, 30)))); /* subtle violet dispersion rim */
+  gfx_ring(x, y, w, h, r, 1, WHITE_A((int)(fminf(44 * k, 96))));
   lglass_rim(x, y, w, h, r, 0.10f * k, 0.55f * fminf(k, 1.4f), 1); lglass_rim(x, y, w, h, r, 0.05f * k, 0.30f * fminf(k, 1.4f), 0);
 }
 void lglass_accent(float x, float y, float w, float h, float r, float a) { /* the lit one: accent glass, its sheen crossing it from corner to corner, a thin glassy edge in a lighter accent */

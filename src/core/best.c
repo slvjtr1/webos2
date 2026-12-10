@@ -619,7 +619,9 @@ static void decide(int force) {
   if (!F.on || F.fin) return;
   double el = app_now() - F.t0;
   if (!F.done && !force && el < 10) return;
-  const Stream **l = F.n ? malloc(F.n * sizeof *l) : NULL; int nl = 0; for (int i = 0; i < F.n; i++) if (!was_skipped(&F.all[i])) l[nl++] = &F.all[i]; /* never one that just failed */
+  const Stream **l = F.n ? malloc(F.n * sizeof *l) : NULL;
+  if (F.n && !l) return;
+  int nl = 0; for (int i = 0; i < F.n; i++) if (!was_skipped(&F.all[i])) l[nl++] = &F.all[i]; /* never one that just failed */
   BestRate r; const Stream *b = best_pick(l, nl, F.dur, NULL, -1, &r); free(l);
   if (!b) { if (!F.done && el < 30) return; F.fin = 1; BestDoneCb cb = F.cb; void *ud = F.ud; fprintf(stderr, "[best] nothing suits this TV (%d streams)\n", F.n); flow_end(); if (cb) cb(NULL, NULL, ud); return; }
   F.fin = 1; char info[2048]; best_stream_info(b, info, sizeof info); if (strlen(info) > 160) info[160] = 0; fprintf(stderr, "[best] %s | %s\n", r.sum, info);
@@ -629,8 +631,13 @@ static void decide(int force) {
 static void on_part(StreamGroup *g, int gi, void *ud) {
   (void)gi;
   if (F.on && !F.fin && (unsigned)(uintptr_t)ud == F.tok) {
-    if (F.n + g->n > F.cap) { F.cap = (F.n + g->n) * 2; F.all = realloc(F.all, F.cap * sizeof *F.all); }
-    memcpy(F.all + F.n, g->items, g->n * sizeof *g->items); F.n += g->n; say(); decide(0);
+    if (F.n + g->n > F.cap) {
+      int nc = (F.n + g->n) * 2;
+      Stream *na = realloc(F.all, (size_t)nc * sizeof *F.all);
+      if (na) { F.all = na; F.cap = nc; }
+    }
+    if (F.n + g->n <= F.cap) { memcpy(F.all + F.n, g->items, g->n * sizeof *g->items); F.n += g->n; }
+    say(); decide(0);
   }
   free(g->items); /* the part's streams belong to whoever receives them */
 }
@@ -662,7 +669,9 @@ void best_tick(void) {
 #endif
 
 /* ---- formats this TV refused (see best.h) ---- */
+#ifndef SB_BEST_PURE
 static const char *const FMT_KEY[5] = { "refAv1", "refHevc10", "refDv", "ref4k", "refHdr" };
+#endif
 static int fmt_bit(int fmt) { for (int i = 0; i < 5; i++) if (fmt == 1 << i) return i; return -1; }
 const char *best_fmt_word(int fmt) { static const char *const W[5] = { "AV1", "HEVC 10-bit", "Dolby Vision", "4K", "HDR" }; int b = fmt_bit(fmt); return b >= 0 ? W[b] : "?"; }
 int best_fmt_of(const char *label) {

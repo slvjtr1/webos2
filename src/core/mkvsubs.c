@@ -217,7 +217,7 @@ static int each_track(void *c_, unsigned id, long d, long long sz, long at) { Ct
   return 0; }
 static int each_tracks(void *c_, unsigned id, long d, long long sz, long at) { Ctx *c = c_; (void)at;
   if (id != ID_TRACKENTRY || sz < 0 || c->info->ntr >= 64) return 0;
-  Track *t = &c->info->tr[c->info->ntr]; memset(t, 0, sizeof *t); strcpy(t->lang, "eng"); t->def = 1;
+  Track *t = &c->info->tr[c->info->ntr]; memset(t, 0, sizeof *t); snprintf(t->lang, sizeof t->lang, "eng"); t->def = 1;
   Ctx k = *c; k.t = t; each(c->b, c->n, d, d + (long)sz, each_track, &k);
   if (t->bcp[0] && (!t->lang[0] || !strcmp(t->lang, "und"))) { char *dash = strchr(t->bcp, '-'); if (dash) *dash = 0; snprintf(t->lang, sizeof t->lang, "%s", t->bcp); }
   if (!strcmp(t->lang, "und")) t->lang[0] = 0;

@@ -22,7 +22,7 @@ static int tc(const char *s, double *out, const char **end) {
 }
 static int cmp_cue(const void *a, const void *b) { double x = ((const Cue *)a)->s, y = ((const Cue *)b)->s; return x < y ? -1 : x > y; }
 static void cue_add(Cue **cues, int *n, int *cap, double s, double e, const char *t) {
-  if (*n == *cap) { *cap = *cap ? *cap * 2 : 256; *cues = realloc(*cues, *cap * sizeof **cues); }
+  if (*n == *cap) { int nc = *cap ? *cap * 2 : 256; Cue *nq = realloc(*cues, (size_t)nc * sizeof **cues); if (!nq) return; *cues = nq; *cap = nc; }
   (*cues)[*n].s = s; (*cues)[*n].e = e; (*cues)[*n].t = strdup(t); (*n)++;
 }
 
@@ -51,6 +51,7 @@ static char *to_text(const unsigned char *b, size_t n, const char *lang) {
   else if (n >= 4) { size_t lim = n < 512 ? n & ~(size_t)1 : 512, ze = 0, zo = 0; for (size_t i = 0; i < lim; i += 2) { ze += !b[i]; zo += !b[i + 1]; }
     if (zo * 3 > lim / 2 && ze * 10 < lim / 2) be = 0; else if (ze * 3 > lim / 2 && zo * 10 < lim / 2) be = 1; }
   char *out = malloc(n * 3 + 8); size_t o = 0;
+  if (!out) return NULL;
   if (be >= 0) for (size_t i = 0; i + 1 < n; i += 2) { unsigned c = be ? (unsigned)(b[i] << 8 | b[i + 1]) : (unsigned)(b[i + 1] << 8 | b[i]);
       if (c >= 0xd800 && c < 0xdc00 && i + 3 < n) { unsigned d = be ? (unsigned)(b[i + 2] << 8 | b[i + 3]) : (unsigned)(b[i + 3] << 8 | b[i + 2]); if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i += 2; } }
       if (c) o += put_utf8(out + o, c); }
@@ -121,9 +122,10 @@ static char *body_text(const unsigned char *body, size_t len, const char *lang) 
   if (len >= 2 && body[0] == 0x1f && body[1] == 0x8b) {
     z_stream z; memset(&z, 0, sizeof z); if (inflateInit2(&z, 16 + MAX_WBITS) != Z_OK) return NULL;
     size_t cap = len * 4 + 4096; buf = malloc(cap); int rc = Z_OK;
+    if (!buf) { inflateEnd(&z); return NULL; }
     z.next_in = (unsigned char *)body; z.avail_in = (uInt)len;
     while (rc == Z_OK) {
-      if (cap - n < 4096) { if (cap >= 16u << 20) break; cap *= 2; buf = realloc(buf, cap); }
+      if (cap - n < 4096) { if (cap >= 16u << 20) break; size_t nc = cap * 2; unsigned char *nb = realloc(buf, nc); if (!nb) break; buf = nb; cap = nc; }
       z.next_out = buf + n; z.avail_out = (uInt)(cap - n - 1); rc = inflate(&z, Z_NO_FLUSH); n = cap - 1 - z.avail_out;
     }
     inflateEnd(&z); if (rc != Z_STREAM_END && !n) { free(buf); return NULL; }
@@ -286,13 +288,14 @@ static void entry_name(SubEntry *e) {
 }
 static int cmp_entry(const void *a, const void *b) { const SubEntry *x = a, *y = b; if (x->from != y->from) return x->from - y->from; if (x->order != y->order) return x->order - y->order; return x->n - y->n; }
 static void find_deliver(FindQ *f) {
-  SubEntry *out = malloc((f->n ? f->n : 1) * sizeof *out); memcpy(out, f->all, f->n * sizeof *out);
-  f->cb(out, f->n, f->pending <= 0, f->nok, f->ud);
+  SubEntry *out = malloc((f->n ? f->n : 1) * sizeof *out);
+  if (out && f->n) memcpy(out, f->all, f->n * sizeof *out);
+  f->cb(out, out ? f->n : 0, f->pending <= 0, f->nok, f->ud);
   if (f->pending <= 0) { free(f->all); free(f); }
 }
 static void find_add(FindQ *f, const SubEntry *e, int n) {
   for (int i = 0; i < n; i++) { int dup = 0; for (int k = 0; k < f->n && !dup; k++) dup = !strcmp(f->all[k].url, e[i].url); if (dup) continue;
-    if (f->n == f->cap) { f->cap = f->cap ? f->cap * 2 : 64; f->all = realloc(f->all, f->cap * sizeof *f->all); }
+    if (f->n == f->cap) { int nc = f->cap ? f->cap * 2 : 64; SubEntry *na = realloc(f->all, (size_t)nc * sizeof *f->all); if (!na) break; f->all = na; f->cap = nc; }
     f->all[f->n] = e[i]; entry_name(&f->all[f->n]); f->n++; }
   qsort(f->all, f->n, sizeof *f->all, cmp_entry);
 }
@@ -318,21 +321,21 @@ static void *find_main(void *a) { plat_thread_background(5);
 }
 int subs_addons_for(const char *type, const char *vid) { return addon_count_subs(type, vid); }
 void subs_find(const SubQuery *q, const SubEntry *own, int nown, void (*cb)(SubEntry *, int, int, int, void *), void *ud) {
-  FindQ *f = calloc(1, sizeof *f); f->q = *q; f->cb = cb; f->ud = ud;
+  FindQ *f = calloc(1, sizeof *f); if (!f) { cb(NULL, 0, 1, 0, ud); return; } f->q = *q; f->cb = cb; f->ud = ud;
   cJSON *a = sb_addons(); const cJSON *ad; int order = 0;
   if (a) cJSON_ArrayForEach(ad, a) { order++; if (f->nsrc >= 16 || !addon_serves_subs(ad, q->type, q->vid)) continue; FindSrc *s = &f->src[f->nsrc++];
     snprintf(s->name, sizeof s->name, "%s", addon_name(ad)); addon_base(ad, s->base, sizeof s->base); addon_query(ad, s->q, sizeof s->q); s->from = SUB_ADDON; s->order = order; }
   if (nown) find_add(f, own, nown);
   f->pending = f->nsrc;
   if (!f->nsrc) { find_deliver(f); return; } /* only the stream's own: final at once */
-  if (nown) { SubEntry *out = malloc(f->n * sizeof *out); memcpy(out, f->all, f->n * sizeof *out); cb(out, f->n, 0, 0, ud); } /* the stream's own at once */
+  if (nown && f->n) { SubEntry *out = malloc(f->n * sizeof *out); if (out) { memcpy(out, f->all, f->n * sizeof *out); cb(out, f->n, 0, 0, ud); } } /* the stream's own at once */
   pthread_t t; if (pthread_create(&t, NULL, find_main, f)) find_main(f); else pthread_detach(t);
 }
 
 /* ---- YouTube timed text (trailer captions) ------------------------------------------------------ */
 /* the entities these files use; &amp; first, so the classic format's doubly escaped "&amp;#39;" comes out whole */
 static void tt_text(const char *s, size_t n, int stripTags, char *out, size_t cap) {
-  char *raw = malloc(n + 1); size_t o = 0; int tag = 0;
+  char *raw = malloc(n + 1); if (!raw) { if (cap) out[0] = 0; return; } size_t o = 0; int tag = 0;
   for (size_t i = 0; i < n; i++) { char c = s[i]; if (stripTags) { if (c == '<') { tag = 1; continue; } if (tag) { if (c == '>') tag = 0; continue; } } raw[o++] = c; }
   raw[o] = 0;
   static const char *ent[][2] = { { "&amp;", "&" }, { "&lt;", "<" }, { "&gt;", ">" }, { "&quot;", "\"" }, { "&#39;", "'" } };

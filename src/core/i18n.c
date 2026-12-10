@@ -15,7 +15,7 @@ static unsigned hash_str(const char *s) { unsigned h = 2166136261u; while (*s) h
 static void index_build(void) {
   free(idx); idx = NULL; idxCap = 0; if (!dict) return;
   unsigned n = (unsigned)cJSON_GetArraySize(dict); idxCap = 64; while (idxCap < n * 2) idxCap <<= 1;
-  idx = calloc(idxCap, sizeof *idx); const cJSON *it;
+  idx = calloc(idxCap, sizeof *idx); if (!idx) { idxCap = 0; return; } const cJSON *it;
   cJSON_ArrayForEach(it, dict) if (it->string) { unsigned i = hash_str(it->string) & (idxCap - 1); while (idx[i] && strcmp(idx[i]->string, it->string)) i = (i + 1) & (idxCap - 1); idx[i] = it; }
 }
 static const char *codes[] = { "en", "ar", "fr", "es", "de", "it", "pt", "pt-BR", "ru", "tr", "pl", "nl", "el", "ro", "hu", "cs", "sk", "uk", "bg", "sr", "hr", "sv", "da", "no", "fi", "id", "vi", "fa" }; /* pt-BR: its own words (a Brazilian TV picks it), pt the European ones */
@@ -23,7 +23,13 @@ static const char *codes[] = { "en", "ar", "fr", "es", "de", "it", "pt", "pt-BR"
 static const char *names[] = { "English", "العربية", "Français", "Español", "Deutsch", "Italiano", "Português", "Português (Brasil)", "Русский", "Türkçe", "Polski", "Nederlands", "Ελληνικά", "Română", "Magyar", "Čeština", "Slovenčina", "Українська", "Български", "Srpski", "Hrvatski",
   "Svenska", "Dansk", "Norsk", "Suomi", "Bahasa Indonesia", "Tiếng Việt", "فارسی" };
 
-static char *read_all(const char *p) { FILE *f = fopen(p, "rb"); if (!f) return NULL; fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET); char *b = malloc(n + 1); size_t g = fread(b, 1, n, f); b[g] = 0; fclose(f); return b; }
+static char *read_all(const char *p) {
+  FILE *f = fopen(p, "rb"); if (!f) return NULL;
+  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+  long n = ftell(f); if (n < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+  char *b = malloc((size_t)n + 1); if (!b) { fclose(f); return NULL; }
+  size_t g = n ? fread(b, 1, (size_t)n, f) : 0; b[g] = 0; fclose(f); return b;
+}
 static int known(const char *c) { for (int i = 0; i < NLANG; i++) if (!strcmp(codes[i], c)) return 1; return 0; }
 /* the TV's own language, two letters: its settings service (asked once, the answer kept for the next start),
    else the last answer it gave, else the environment */

@@ -50,7 +50,7 @@ static const char *LANGS[][2] = { { "eng", "English" }, { "spa", "Spanish" }, { 
   { "slo", "Slovak" }, { "slv", "Slovenian" }, { "spl", "Spanish (LA)" }, { "pob", "Portuguese (BR)" } };
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 /* a caption's language: the "/en-US-…" part of its URL, else its display name, else English */
-static void guess_lang(const char *name, const char *url, char *out) {
+static void guess_lang(const char *name, const char *url, char *out, size_t cap) {
   static const char *two[][2] = { { "en", "eng" }, { "es", "spa" }, { "fr", "fre" }, { "de", "ger" }, { "it", "ita" }, { "pt", "por" }, { "ru", "rus" },
     { "ar", "ara" }, { "nl", "dut" }, { "pl", "pol" }, { "tr", "tur" }, { "sv", "swe" }, { "ro", "rum" }, { "el", "gre" }, { "he", "heb" },
     { "hi", "hin" }, { "ko", "kor" }, { "ja", "jpn" }, { "zh", "chi" },
@@ -60,13 +60,13 @@ static void guess_lang(const char *name, const char *url, char *out) {
     int n = 0; while (n < 3 && lower(p[1 + n]) >= 'a' && lower(p[1 + n]) <= 'z') n++;
     for (int k = n; k >= 2; k--) { char c = p[1 + k]; if (c != '-' && c != '_') continue;
       char code[4] = { 0 }; for (int i = 0; i < k; i++) code[i] = (char)lower(p[1 + i]);
-      for (size_t i = 0; i < sizeof two / sizeof two[0]; i++) if (!strcmp(code, two[i][0])) { strcpy(out, two[i][1]); return; }
-      if (k == 3) { strcpy(out, code); return; }
+      for (size_t i = 0; i < sizeof two / sizeof two[0]; i++) if (!strcmp(code, two[i][0])) { snprintf(out, cap, "%s", two[i][1]); return; }
+      if (k == 3) { snprintf(out, cap, "%s", code); return; }
       goto byname; } /* the first match decides, as the pattern would */
   }
 byname:
-  for (size_t i = 0; name && i < sizeof LANGS / sizeof LANGS[0]; i++) if (!strcasecmp(name, LANGS[i][1])) { strcpy(out, LANGS[i][0]); return; }
-  strcpy(out, "eng");
+  for (size_t i = 0; name && i < sizeof LANGS / sizeof LANGS[0]; i++) if (!strcasecmp(name, LANGS[i][1])) { snprintf(out, cap, "%s", LANGS[i][0]); return; }
+  snprintf(out, cap, "eng");
 }
 
 static int valid_yt(const char *s) {
@@ -191,7 +191,7 @@ static void on_innertube(int st, const unsigned char *body, size_t len, void *ud
       const cJSON *nm = js_obj(c, "name"), *runs = js_arr(nm, "runs"), *r0 = runs ? cJSON_GetArrayItem(runs, 0) : NULL;
       const char *snm = js_str(r0, "text", js_str(nm, "simpleText", "English")); if (!*snm) snm = "English";
       char lc[16]; cpy(lc, sizeof lc, js_str(c, "languageCode", "")); for (char *q = lc; *q; q++) *q = (char)lower(*q);
-      char lang[8]; if (!strcmp(lc, "en")) strcpy(lang, "eng"); else if (strlen(lc) == 2) guess_lang(snm, "", lang); else cpy(lang, sizeof lang, lc);
+      char lang[8]; if (!strcmp(lc, "en")) snprintf(lang, sizeof lang, "eng"); else if (strlen(lc) == 2) guess_lang(snm, "", lang, sizeof lang); else cpy(lang, sizeof lang, lc);
       cJSON *s = cJSON_CreateObject(); cJSON_AddStringToObject(s, "name", snm); cJSON_AddStringToObject(s, "lang", lang); cJSON_AddStringToObject(s, "url", bu); cJSON_AddStringToObject(s, "kind", "timedtext");
       cJSON_AddItemToArray(subs, s);
     }
@@ -284,7 +284,7 @@ static cJSON *imdb_list(const cJSON *j) {
     cJSON *v = cJSON_CreateObject(), *subs = cJSON_CreateArray(); const cJSON *t;
     cJSON_ArrayForEach(t, js_arr(n, "timedTextTracks")) {
       const char *u = js_str(t, "url", ""); if (!*u) continue;
-      const char *snm = js_str(js_obj(t, "displayName"), "value", "English"); char lang[8]; guess_lang(snm, u, lang);
+      const char *snm = js_str(js_obj(t, "displayName"), "value", "English"); char lang[8]; guess_lang(snm, u, lang, sizeof lang);
       cJSON *s = cJSON_CreateObject(); cJSON_AddStringToObject(s, "name", snm); cJSON_AddStringToObject(s, "lang", lang); cJSON_AddStringToObject(s, "url", u); cJSON_AddStringToObject(s, "kind", "srt");
       cJSON_AddItemToArray(subs, s);
     }

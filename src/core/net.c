@@ -86,7 +86,11 @@ static unsigned nextId = 1; static int npending;
 static size_t on_data(char *p, size_t s, size_t n, void *ud) {
   Req *r = ud; size_t add = s * n;
   if (r->cancelled) return 0;
-  if (r->len + add + 1 > r->cap) { r->cap = (r->len + add + 1) * 2; r->body = realloc(r->body, r->cap); }
+  if (r->len + add + 1 > r->cap) {
+    size_t nc = (r->len + add + 1) * 2; unsigned char *nb = realloc(r->body, nc);
+    if (!nb) return 0;
+    r->body = nb; r->cap = nc;
+  }
   memcpy(r->body + r->len, p, add); r->len += add; r->body[r->len] = 0; return add;
 }
 /* net_size: "Content-Range: bytes 0-0/<total>" (a 200 instead: its Content-Length); each redirect starts over */
@@ -311,8 +315,11 @@ unsigned net_post_hdr_t(const char *url, const char *body, const char *contentTy
   return enqueue_c(url, headers, body ? body : "", contentType ? contentType : "", timeoutMs, cb, ud);
 }
 unsigned net_send(const char *method, const char *url, const char *headers, const void *body, size_t len, int timeoutMs, NetCb cb, void *ud) {
-  Req *r = calloc(1, sizeof *r); r->url = strdup(url); r->hdr = headers ? strdup(headers) : NULL; r->method = strcmp(method, "POST") ? strdup(method) : NULL; r->cb = cb; r->ud = ud; r->timeoutMs = timeoutMs;
-  r->post = malloc(len + 1); memcpy(r->post, body, len); r->post[len] = 0; r->postLen = len;
+  Req *r = calloc(1, sizeof *r); if (!r) return 0;
+  r->url = strdup(url); r->hdr = headers ? strdup(headers) : NULL; r->method = strcmp(method, "POST") ? strdup(method) : NULL; r->cb = cb; r->ud = ud; r->timeoutMs = timeoutMs;
+  r->post = malloc(len + 1);
+  if (!r->url || !r->post) { free(r->url); free(r->hdr); free(r->method); free(r->post); free(r); return 0; }
+  if (body && len) memcpy(r->post, body, len); r->post[len] = 0; r->postLen = len;
   pthread_mutex_lock(&mu);
   r->id = nextId++; push_req(r); npending++;
   pthread_mutex_unlock(&mu);
@@ -344,7 +351,8 @@ void net_json_free(cJSON *j) {
   pthread_mutex_lock(&jfMu);
   if (!jfThread) { pthread_t t; if (pthread_create(&t, NULL, jf_run, NULL) == 0) { pthread_detach(t); jfThread = 1; } }
   if (!jfThread) { pthread_mutex_unlock(&jfMu); cJSON_Delete(j); return; }
-  JF *f = malloc(sizeof *f); f->j = j; f->next = jfHead; jfHead = f; pthread_cond_signal(&jfCv); pthread_mutex_unlock(&jfMu);
+  JF *f = malloc(sizeof *f); if (!f) { pthread_mutex_unlock(&jfMu); cJSON_Delete(j); return; }
+  f->j = j; f->next = jfHead; jfHead = f; pthread_cond_signal(&jfCv); pthread_mutex_unlock(&jfMu);
 }
 static const unsigned char *curBody; static cJSON *curJson;
 cJSON *net_json(const unsigned char *body) {
@@ -475,7 +483,7 @@ void net_range_free(NetRange *r) { if (!r) return; if (r->c) f_easy_cleanup(r->c
 static int range_once(NetRange *h, const char *url, long long start, long len, unsigned char **out, long *got, long long *total, int *httpStatus, int timeoutMs) {
   *out = NULL; *got = 0; if (total) *total = -1; if (httpStatus) *httpStatus = 0;
   if (!h || len <= 0) return NR_NET;
-  RangeCtx r; memset(&r, 0, sizeof r); r.buf = malloc(len); r.len = len; r.total = -1; r.crStart = -1; r.reqStart = start;
+  RangeCtx r; memset(&r, 0, sizeof r); r.buf = malloc(len); if (!r.buf) return NR_NET; r.len = len; r.total = -1; r.crStart = -1; r.reqStart = start;
   r.isRange = start > 0; /* asked from past the start: a 200 means no Range support */
   char rg[64]; snprintf(rg, sizeof rg, "%lld-%lld", start, start + len - 1);
   CURL *c = h->c;
