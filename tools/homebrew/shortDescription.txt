@@ -1,1 +1,1 @@
-A native app for Stremio addons, written in C. Unofficial.
+A native Stremio addon app in C with true 4K priority and noise/grain removal. Unofficial.

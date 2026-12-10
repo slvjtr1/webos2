@@ -13,8 +13,8 @@ export SB_RELEASE=1 # (built for people: development-only switches, such as the 
 VER="${1:?usage: tools/release.sh VERSION [site-dir]}"
 SITE="${2:-$ROOT/../stremioorigin-site}"
 ID=tv.stremioorigin.app
-BASE="https://stremio-origin.github.io/webos"
-SRC="https://github.com/stremio-origin/webos"
+BASE="https://slvjtr1.github.io/webos2"
+SRC="https://github.com/slvjtr1/webos2"
 [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must look like 1.0.1"; exit 1; }
 mkdir -p "$SITE"
 
@@ -32,8 +32,8 @@ rm -f "$ROOT/dist/${ID}_${VER}_arm.ipk"
 "$ROOT/tools/package.sh" >/dev/null
 IPK="$ROOT/dist/${ID}_${VER}_arm.ipk"
 [ -f "$IPK" ] || { echo "no $IPK"; exit 1; }
-SHA=$(shasum -a 256 "$IPK" | cut -d' ' -f1)
-mkdir -p "$ROOT/dist/dbg/$VER" && cp "$ROOT/build/webos/stremioorigin.dbg" "$ROOT/dist/dbg/$VER/" # kept per version: a shared crash report names its code from it (getlogs)
+SHA=$( (command -v shasum >/dev/null && shasum -a 256 "$IPK" || sha256sum "$IPK") | cut -d' ' -f1)
+mkdir -p "$ROOT/dist/dbg/$VER" && [ -f "$ROOT/build/webos/stremioorigin.dbg" ] && cp "$ROOT/build/webos/stremioorigin.dbg" "$ROOT/dist/dbg/$VER/" || true # kept per version: a shared crash report names its code from it (getlogs)
 
 rm -f "$SITE"/${ID}_*_arm.ipk
 cp "$IPK" "$SITE/"
