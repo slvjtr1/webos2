@@ -9,6 +9,13 @@ def scrub_tar(blob, gz):
     dst = tarfile.open(fileobj=out, mode='w:gz' if gz else 'w', format=tarfile.GNU_FORMAT)
     for m in src.getmembers():
         m.uid = m.gid = 0; m.uname = m.gname = 'root'
+        if m.isdir(): m.mode = 0o755
+        elif m.isfile():
+            base = m.name.rsplit('/', 1)[-1]
+            if base == 'stremioorigin' or base.endswith('.so') or base.endswith('.sh'):
+                m.mode = 0o755
+            else:
+                m.mode = 0o644
         dst.addfile(m, src.extractfile(m) if m.isfile() else None)
     dst.close(); return out.getvalue()
 
