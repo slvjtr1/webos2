@@ -223,25 +223,41 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
   const char *rl = best_res_of(t); int r = res_n(rl), rr = r ? r : 720; char hd[32], au[32], a0[32]; best_hdr_of(t, hd, sizeof hd); best_audio_of(t, au, sizeof au);
   snprintf(a0, sizeof a0, "%s", au); { char *sp = strchr(a0, ' '); if (sp) *sp = 0; }
   if (r > (c->maxRes ? c->maxRes : 1080)) return 0; /* above the panel's resolution: the TV fails to play it */
-  double sc = by_res(rr, 400, 340, 300, 200, 80);
+  int maxQ = best_max_quality(), cleanS = best_clean_source();
+  double sc = by_res(rr, maxQ ? 480 : 400, maxQ ? 380 : 340, 300, 200, 80);
   if (!r) sc -= 40;
-  sc += strstr(l, "remux") ? 30 : (strstr(l, "bluray") || strstr(l, "blu ray") || strstr(l, "bdrip") || strstr(l, "brrip")) ? 24 : (strstr(l, "webdl") || strstr(l, "web dl") || strstr(l, "webrip") || has_word(l, "web")) ? 20 : strstr(l, "hdtv") ? 4 : 0;
-  if (hd[0]) sc += c->hdr ? 12 : -10;
-  int dv = has_word(l, "dv") || has_word(l, "dovi") || has_word(l, "dolby vision"); if (dv) sc += c->dv ? 20 : (strstr(l, "hdr") ? -5 : -30); /* the TV's own Dolby Vision first; without it the HDR base plays */
+  int isRemux = strstr(l, "remux") != NULL;
+  int isBluray = !isRemux && (has_word(l, "bluray") || strstr(l, "blu ray") != NULL);
+  int isRip = strstr(l, "bdrip") || strstr(l, "brrip") || strstr(l, "hdrip") || has_word(l, "dvdrip");
+  int isWebDl = has_word(l, "webdl") || strstr(l, "web dl") != NULL;
+  int isWebRip = strstr(l, "webrip") != NULL;
+  sc += isRemux ? (cleanS ? 45 : 30) : isBluray ? (cleanS ? 32 : 24) : isWebDl ? (cleanS ? 22 : 20) : isRip ? (cleanS ? 4 : 24) : isWebRip ? (cleanS ? 6 : 20) : has_word(l, "web") ? 18 : strstr(l, "hdtv") ? (cleanS ? -12 : 4) : 0;
+  if (cleanS) {
+    if (has_word(l, "yify") || has_word(l, "yts")) sc -= 40;
+    if (strstr(l, "hdrip") || strstr(l, "dvdrip")) sc -= 25;
+    if (has_word(l, "upscale") || has_word(l, "upscaled")) sc -= 25;
+  }
+  if (hd[0]) sc += c->hdr ? (maxQ ? 18 : 12) : -10;
+  int dv = has_word(l, "dv") || has_word(l, "dovi") || has_word(l, "dolby vision"); if (dv) sc += c->dv ? (maxQ ? 26 : 20) : (strstr(l, "hdr") ? -5 : -30); /* the TV's own Dolby Vision first; without it the HDR base plays */
   int dm = best_dts_mode(), dts = dm != 2 && strstr(au, "DTS") != NULL, thd = strstr(au, "TrueHD") != NULL, cdts = dm == 1 ? 0 : c->dts; /* DTS: Off, neither favoured nor avoided; Convert, it will be; Auto, what was found out */
-  int mute = ((dts && !cdts && dm != 1) || (thd && !c->truehd)) && !other_audio(l); /* nothing else named: the sound is the one this TV can't decode (DTS set to Convert: it will be) */
+  /* In maxQuality mode, DTS/TrueHD convert on-device without touching 4K video, so don't let mute demote a Remux below compressed tracks */
+  int mute = maxQ ? 0 : (((dts && !cdts && dm != 1) || (thd && !c->truehd)) && !other_audio(l)); /* nothing else named: the sound is the one this TV can't decode (DTS set to Convert: it will be) */
   if ((dts && cdts) || (thd && c->truehd)) sc += 16; /* the TV decodes the special track: the best sound it can give */
-  else if (dts || thd) sc -= 45;                       /* the file's other tracks have to stand in */
+  else if (dts || thd) sc -= maxQ ? 4 : 45;            /* the file's other tracks have to stand in */
   else if (!strcmp(a0, "EAC3")) sc += 14; else if (!strcmp(a0, "AC3")) sc += 12; else if (!strcmp(a0, "AAC")) sc += 8; else if (!strcmp(a0, "Opus") || !strcmp(a0, "FLAC")) sc -= 15;
   if (strstr(au, "Atmos")) sc += 6;
   int nodec = 0; if (has_word(l, "av1") && !c->av1) { sc -= 200; nodec = 1; } /* nothing to fall back to: the picture won't decode */
   { int ten = has_word(l, "10bit") || strstr(l, "10 bit") || has_word(l, "hi10") || has_word(l, "hi10p"), hevc = has_word(l, "x265") || has_word(l, "hevc") || has_word(l, "h265") || strstr(l, "h 265");
     int avc = has_word(l, "x264") || has_word(l, "h264") || strstr(l, "h 264") || has_word(l, "avc");
     if ((has_word(l, "hi10") || has_word(l, "hi10p") || (ten && avc)) && !hevc) return 0; /* 10-bit H.264 (Hi10P, common in anime): no TV's decoder takes it, the player only fails */
-    if (hevc && ten && best_fmt_avoided(FMT_HEVC10)) return 0; } /* (HEVC 10-bit this TV refused twice) */
+    if (hevc && ten && best_fmt_avoided(FMT_HEVC10)) return 0; /* (HEVC 10-bit this TV refused twice) */
+    if (cleanS && hevc && ten) sc += 14; } /* 10-bit HEVC resists banding and block noise */
   sc += lang_score(t, l); /* the user's languages (settings) */
   double mb = size_mb(t), need = mb ? mb * 8 / (dur * 60) : by_res(rr, 22, 12, 8, 4, 2);
-  if (mb) sc += fmin(18, need / by_res(rr, 20, 10, 6, 3, 1.5) * 8); /* more bitrate for the same picture: better */
+  if (mb) {
+    sc += fmin(maxQ ? 36 : 18, need / by_res(rr, maxQ ? 35 : 20, 10, 6, 3, 1.5) * (maxQ ? 16 : 8)); /* more bitrate for the same picture: better */
+    if (cleanS && need < by_res(rr, 12.0, 6.0, 3.5, 1.8, 0.9)) sc -= 25; /* low-bitrate re-encodes carry visible noise/blocking */
+  }
   double line = mbps ? mbps : (p2p ? 40 : 100), cap = p2p ? fmin(line, sd > 0 ? 2 + sd * 0.8 : 4) : line; /* a swarm gives roughly 0.8 Mbps a seed (1.5 promised too much: an anime swarm far away, a few seeds, crawled) */
   sc += p2p ? (sd < 0 ? -80 : fmin(45, 7 * log(sd + 1) / M_LN2) - 35) : 40; /* seeds unknown: its health can't be told */
   if (!o) return 1;
@@ -257,9 +273,10 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
   return 1;
 }
 static const TvCaps FALLBACK = { 1080, 0, 0, 0, 0, 0 };
-/* c NULL: the kept caps, else a 1080p panel (a caller asking only for the summary line); mbps < 0: the measured speed */
+static const TvCaps FALLBACK_4K = { 2160, 0, 0, 0, 0, 0 };
+/* c NULL: the kept caps, else a 1080p/2160p panel (a caller asking only for the summary line); mbps < 0: the measured speed */
 int best_rate(const Stream *s, const TvCaps *c, double mbps, double durMin, BestRate *out) {
-  if (!c) c = best_caps(); if (!c) c = &FALLBACK; if (mbps < 0) mbps = best_net_mbps();
+  if (!c) c = best_caps(); if (!c) c = best_max_quality() ? &FALLBACK_4K : &FALLBACK; if (mbps < 0) mbps = best_net_mbps();
   return rate(s, c, mbps, durMin, out, NULL); }
 /* what a list shows of a stream (the player's sources): its facts, size and source, the release's name, and the one
    thing that matters most for this TV, if any (out: it won't play here at all). Read as the score reads it */
@@ -272,7 +289,7 @@ static void rel_name(const Stream *s, char *out, size_t cap) { /* the release: t
   if (best && bs >= 4) { snprintf(out, cap, "%.*s", bl, best); return; }
   out[0] = 0; }
 void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, BestFacts *f) {
-  memset(f, 0, sizeof *f); if (!c) c = best_caps(); if (!c) c = &FALLBACK; if (mbps < 0) mbps = best_net_mbps(); if (durMin <= 0) durMin = 110;
+  memset(f, 0, sizeof *f); if (!c) c = best_caps(); if (!c) c = best_max_quality() ? &FALLBACK_4K : &FALLBACK; if (mbps < 0) mbps = best_net_mbps(); if (durMin <= 0) durMin = 110;
   char t[2048], l[2048]; best_stream_info(s, t, sizeof t); lower(t, l, sizeof l); blank(l, "._-[]()");
   const char *rl = best_res_of(t); int r = res_n(rl); char hd[32], au[32]; best_hdr_of(t, hd, sizeof hd); best_audio_of(t, au, sizeof au);
   { char h2[32]; size_t k = 0; for (const char *p = hd; *p && k + 1 < sizeof h2; ) { if (!strncmp(p, " \xc2\xb7 ", 4)) { h2[k++] = ' '; p += 4; } else h2[k++] = *p++; } h2[k] = 0; snprintf(hd, sizeof hd, "%s", h2); }
@@ -312,11 +329,13 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
    ahead on (30% kept an 80 GB remux off a 100 Mbit/s TV that measures 90), 60% for a torrent, whose swarm is uneven. The first resolution with such a stream wins (its
    best one); when nothing fits anywhere, the lightest stream at the TV's resolution. */
 const Stream *best_pick(const Stream *const *list, int n, double durMin, const TvCaps *c, double mbps, BestRate *out) {
-  if (!c) { c = best_caps(); if (!c) c = &FALLBACK; }
+  int maxQ = best_max_quality();
+  if (!c) { c = best_caps(); if (!c) c = maxQ ? &FALLBACK_4K : &FALLBACK; }
   if (mbps < 0) mbps = best_net_mbps();
   if (durMin <= 0) durMin = 100;
-  int mx = c->maxRes ? c->maxRes : 1080;
+  int mx = c->maxRes ? c->maxRes : (maxQ ? 2160 : 1080);
   BestRate *rs = n > 0 ? malloc(n * sizeof *rs) : NULL; int *tk = n > 0 ? malloc(n * sizeof *tk) : NULL, m = 0;
+  if (n > 0 && (!rs || !tk)) { free(rs); free(tk); return NULL; }
   for (int i = 0; i < n; i++) { int res = 0; if (!list[i] || !list[i]->url[0] || !rate(list[i], c, mbps, durMin, &rs[m], &res)) continue; tk[m++] = res == mx ? 0 : 1 + (mx - res); }
   { /* what can play here first: a picture this TV won't decode (nodec: AV1 without its decoder) is left out while anything
        else can play (the resolution tiers below took such a file at the TV's own resolution over a playable one a tier
@@ -328,11 +347,22 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
     int direct = 0; for (int i = 0; i < m; i++) if (!rs[i].s->p2p) direct = 1;
     if (direct) { int w = 0; for (int i = 0; i < m; i++) if (!rs[i].s->p2p) { rs[w] = rs[i]; tk[w] = tk[i]; w++; } m = w; } }
   const BestRate *best = NULL;
-  /* tiers in order; inside one, the first best score (the web's stable sort) */
+  /* tiers in order; inside one, the first best score (the web's stable sort).
+     In maxQuality mode, never silently downgrade direct streams to a lower resolution because of a single-shot speedtest cap. */
   for (int done = 0, cur = -1; !best && !done; ) {
     int next = -1; for (int i = 0; i < m; i++) if (tk[i] > cur && (next < 0 || tk[i] < next)) next = tk[i];
     if (next < 0) { done = 1; break; } cur = next;
-    for (int i = 0; i < m; i++) if (tk[i] == cur && rs[i].need * (rs[i].s->p2p ? 1.6 : 1.15) <= rs[i].cap && (!best || rs[i].mute < best->mute || (rs[i].mute == best->mute && rs[i].sc > best->sc))) best = &rs[i];
+    for (int i = 0; i < m; i++) {
+      if (tk[i] != cur) continue;
+      if (maxQ && !rs[i].s->p2p) {
+        if (!best || rs[i].sc > best->sc) best = &rs[i];
+      } else if (rs[i].need * (rs[i].s->p2p ? 1.6 : 1.15) <= rs[i].cap && (!best || rs[i].mute < best->mute || (rs[i].mute == best->mute && rs[i].sc > best->sc))) {
+        best = &rs[i];
+      }
+    }
+    if (!best && maxQ) {
+      for (int i = 0; i < m; i++) if (tk[i] == cur && (!best || rs[i].sc > best->sc)) best = &rs[i];
+    }
   }
   if (!best && m) { int top = tk[0]; for (int i = 1; i < m; i++) if (tk[i] < top) top = tk[i];
     for (int i = 0; i < m; i++) if (tk[i] == top && (!best || rs[i].mute < best->mute || (rs[i].mute == best->mute && (rs[i].need < best->need || (rs[i].need == best->need && rs[i].sc > best->sc))))) best = &rs[i]; }
@@ -342,9 +372,13 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
 
 #ifdef SB_BEST_PURE
 int best_dts_mode(void) { return 0; } /* the scoring test: Auto, as the web app scores */
+int best_max_quality(void) { const char *e = getenv("SB_MAX_QUALITY"); return e && !strcmp(e, "1"); }
+int best_clean_source(void) { const char *e = getenv("SB_CLEAN_SOURCE"); return e && !strcmp(e, "1"); }
 #endif
 #ifndef SB_BEST_PURE
 int best_on(void) { return !strcmp(store_get("autoBest", "false"), "true"); }
+int best_max_quality(void) { return strcmp(store_get("maxQuality", "max"), "balanced") != 0; }
+int best_clean_source(void) { return strcmp(store_get("noiseClean", "medium"), "off") != 0; }
 int best_dur(const cJSON *meta, const char *type) {
   const cJSON *rt = meta ? cJSON_GetObjectItemCaseSensitive(meta, "runtime") : NULL; char b[64] = "";
   if (cJSON_IsString(rt) && rt->valuestring) snprintf(b, sizeof b, "%s", rt->valuestring); else if (cJSON_IsNumber(rt)) snprintf(b, sizeof b, "%g", rt->valuedouble);
@@ -366,8 +400,9 @@ const TvCaps *best_caps(void) {
   if (capsKnown < 0) { const cJSON *n = store_node("tvCaps2"); capsKnown = 0;
     if (cJSON_IsObject(n) && cJSON_GetObjectItemCaseSensitive(n, "maxRes")) { caps.maxRes = (int)js_num(n, "maxRes", 1080); caps.hdr = js_bool(n, "hdr", 0); caps.dv = js_bool(n, "dv", 0); caps.av1 = js_bool(n, "av1", 0); caps.truehd = js_bool(n, "truehd", 0); capsKnown = 1;
       caps.dts = best_learned("dts") == 1 || (best_learned("dts") < 0 && js_bool(n, "dtsCfg", 0));
-      /* what playback taught: a format this TV refused twice counts as one it can't play */
-      if (best_fmt_avoided(FMT_AV1)) caps.av1 = 0; if (best_fmt_avoided(FMT_DV)) caps.dv = 0; if (best_fmt_avoided(FMT_HDR)) caps.hdr = 0; if (best_fmt_avoided(FMT_4K) && caps.maxRes > 1080) caps.maxRes = 1080; } } /* the old "dts" (a guess from the webOS release) no longer counts */ /* the old "dts" (a guess from the webOS release) no longer counts */
+      /* what playback taught: a format this TV refused twice counts as one it can't play (never lock 4K down in maxQuality mode) */
+      if (best_fmt_avoided(FMT_AV1)) caps.av1 = 0; if (best_fmt_avoided(FMT_DV)) caps.dv = 0; if (best_fmt_avoided(FMT_HDR)) caps.hdr = 0;
+      if (!best_max_quality() && best_fmt_avoided(FMT_4K) && caps.maxRes > 1080) caps.maxRes = 1080; } } /* the old "dts" (a guess from the webOS release) no longer counts */ /* the old "dts" (a guess from the webOS release) no longer counts */
   if (capsKnown > 0 && caps.dts && best_tv_lacks_dts()) caps.dts = 0; /* (#43: the year known after the caps were read) */
   return capsKnown > 0 ? &caps : NULL;
 }
@@ -465,8 +500,10 @@ static void *caps_worker(void *arg) {
     pthread_mutex_lock(&cfgMu); snprintf(cfgSound, sizeof cfgSound, "%s", cJSON_IsObject(k) ? (al ? a : "none listed") : "?"); snprintf(cfgPic, sizeof cfgPic, "%s", cJSON_IsObject(k) ? (pl ? pi : "none listed") : "?"); pthread_mutex_unlock(&cfgMu); }
   if (cJSON_IsObject(k)) { const cJSON *e; cJSON_ArrayForEach(e, k) { if (!e->string || !cJSON_IsBool(e)) continue; /* tv.model.supportDTS and the like, on firmware that has one */
       char lk[96]; size_t q = 0; for (; e->string[q] && q + 1 < sizeof lk; q++) lk[q] = (char)(e->string[q] >= 'A' && e->string[q] <= 'Z' ? e->string[q] + 32 : e->string[q]); lk[q] = 0;
-      if (strstr(lk, "dts") && !strstr(lk, "pass") && !strstr(lk, "spdif")) { dtsCfg = cJSON_IsTrue(e); fprintf(stderr, "[best] the TV's config: %s %s\n", e->string, dtsCfg ? "true" : "false"); } } }
+      if (strstr(lk, "dts") && !strstr(lk, "pass") && !strstr(lk, "spdif")) { dtsCfg = cJSON_IsTrue(e); fprintf(stderr, "[best] the TV's config: %s %s\n", e->string, dtsCfg ? "true" : "false"); }
+      if ((strstr(lk, "uhd") || strstr(lk, "4k") || strstr(lk, "2160")) && cJSON_IsTrue(e)) c.maxRes = 2160; } }
   cJSON_Delete(j);
+  if (!sure && c.maxRes < 2160 && (c.dv || best_max_quality())) { c.maxRes = 2160; fprintf(stderr, "[best] panel UHD unconfirmed by Luna/SDL: keeping 2160p for max quality\n"); }
   c.dts = dtsCfg == 1; /* what playback learned is applied on the main thread (caps_landed) */
   const char *ov = getenv("SB_TVCAPS"); /* testing: SB_TVCAPS="maxRes=2160,hdr=1,dv=1,av1=0,dts=1,truehd=0" */
   if (ov) { int x; const char *p;

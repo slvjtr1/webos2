@@ -7,6 +7,8 @@
 #include <stddef.h>
 /* the local address for url with reqHdrs / respHdrs ("Name: value" lines); 0 when the proxy cannot start (then url) */
 int hproxy_url(const char *url, const char *reqHdrs, const char *respHdrs, char *out, size_t cap);
+/* same as hproxy_url, with maxQual=1 to lock HLS master playlists to highest resolution & bitrate variants */
+int hproxy_hls_url(const char *url, const char *reqHdrs, const char *respHdrs, int maxQual, char *out, size_t cap);
 
 /* A file the TV plays through here so the app sees its bytes as they pass (the subtitle reader takes its subtitle
    blocks from them: no second download beside the film). A new local address each call; the tap's ud is held (ref +1)

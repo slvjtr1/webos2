@@ -1,0 +1,79 @@
+#define _POSIX_C_SOURCE 200809L
+#include "core/best.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char tbuf[4][256];
+static int tn;
+const char *T(const char *en) { return en; }
+const char *T1(const char *en, const char *k, const char *v) {
+  char *o = tbuf[tn++ & 3], key[40];
+  snprintf(key, sizeof key, "{%s}", k);
+  const char *p = strstr(en, key);
+  if (!p) snprintf(o, 256, "%s", en);
+  else snprintf(o, 256, "%.*s%s%s", (int)(p - en), en, v, p + strlen(key));
+  return o;
+}
+const TvCaps *best_caps(void) { return NULL; }
+double best_net_mbps(void) { return 0; }
+
+static void set_env(const char *k, const char *v) {
+#ifdef _WIN32
+  _putenv_s(k, v);
+#else
+  setenv(k, v, 1);
+#endif
+}
+
+static Stream mk(const char *name, const char *title, const char *url, int p2p) {
+  Stream s;
+  memset(&s, 0, sizeof s);
+  snprintf(s.name, sizeof s.name, "%s", name);
+  snprintf(s.title, sizeof s.title, "%s", title);
+  snprintf(s.url, sizeof s.url, "%s", url);
+  s.p2p = p2p;
+  return s;
+}
+
+int main(void) {
+  TvCaps c4k = { 2160, 1, 1, 1, 0, 0 }; /* 4K DV+HDR TV, no raw DTS/TrueHD passthrough */
+
+  /* 1. True max 4K mode must NOT silently downgrade a 4K Remux to 1080p when single-shot speedtest is lower */
+  Stream s4kRemux = mk("Torrentio", "Movie.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.TrueHD.Atmos.7.1.HEVC\n75 GB", "https://cdn/4k-remux.mkv", 0);
+  Stream s1080p   = mk("Torrentio", "Movie.2024.1080p.WEB-DL.DDP5.1.H264\n8 GB", "https://cdn/1080p.mkv", 0);
+  const Stream *list1[] = { &s1080p, &s4kRemux };
+
+  set_env("SB_MAX_QUALITY", "1");
+  set_env("SB_CLEAN_SOURCE", "1");
+  BestRate r1;
+  const Stream *p1 = best_pick(list1, 2, 120.0, &c4k, 35.0, &r1);
+  assert(p1 == &s4kRemux);
+
+  /* Balanced mode should downgrade to 1080p under 35 Mbps cap */
+  set_env("SB_MAX_QUALITY", "0");
+  set_env("SB_CLEAN_SOURCE", "0");
+  const Stream *p1_bal = best_pick(list1, 2, 120.0, &c4k, 35.0, &r1);
+  assert(p1_bal == &s1080p);
+
+  /* 2. Within 4K tier, untouched 4K TrueHD BluRay Remux beats low-bitrate noisy AAC WEBRip */
+  Stream s4kNoisy = mk("Torrentio", "Movie.2024.2160p.WEBRip.AAC.x264.YIFY\n6 GB", "https://cdn/4k-yify.mkv", 0);
+  const Stream *list2[] = { &s4kNoisy, &s4kRemux };
+  set_env("SB_MAX_QUALITY", "1");
+  set_env("SB_CLEAN_SOURCE", "1");
+  BestRate r2;
+  const Stream *p2 = best_pick(list2, 2, 120.0, &c4k, 100.0, &r2);
+  assert(p2 == &s4kRemux);
+
+  /* 3. Clean-source scoring prefers clean 10-bit HEVC WEB-DL over noisy HDRip / micro-encode at same 1080p resolution */
+  Stream sDirty = mk("Torrentio", "Movie.2024.1080p.HDRip.x264.YTS\n1.6 GB", "https://cdn/hdrip.mkv", 0);
+  Stream sClean = mk("Torrentio", "Movie.2024.1080p.WEB-DL.10bit.HEVC.DDP5.1\n12 GB", "https://cdn/webdl.mkv", 0);
+  const Stream *list3[] = { &sDirty, &sClean };
+  BestRate r3;
+  const Stream *p3 = best_pick(list3, 2, 110.0, &c4k, 100.0, &r3);
+  assert(p3 == &sClean);
+
+  printf("quality tests passed: maxQuality true 4K & clean-source scoring OK\n");
+  return 0;
+}

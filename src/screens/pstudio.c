@@ -130,7 +130,7 @@ static void st_layout(SLay *L, int cat) {
       int per = c.n ? c.n : 1; float cw = (ST_W - (per - 1) * 10.0f) / per; if (widest > cw - 12 && per > 3) { per = 3; cw = (ST_W - 2 * 10.0f) / 3; } /* (a language whose seconds are a word: three a line) */
       for (int i = 0; i < c.n; i++) { SItem *t = si_add(L, IK_CHIP, (i % per) * (cw + 10), y + (i / per) * 74.0f, cw, 60, c.lb[i], "seekStep", c.v[i]); t->px = fit_px(T(c.lb[i]), cw - 12, 26, 700); }
       y += ((c.n + per - 1) / per) * 74.0f - 14 + 12; } break;
-  case C_PICT: y = si_opts(L, y, "aspectMode"); break;
+  case C_PICT: y = si_opts(L, y, "aspectMode"); y = si_step(L, y, "Noise & grain removal", "noiseClean"); break;
   case C_NEXT: y = si_opts(L, y, "nextCard"); break;
   case C_SKIP: y = si_opts(L, y, "skipIntro"); break;
   case C_APPLY: L->bodyY = y; L->bl = text_wrap_count(T(APPLY_BODY), ST_W, 5, 24, 400, 0); y += L->bl * 32 + 12; break;

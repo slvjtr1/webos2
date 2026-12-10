@@ -176,7 +176,7 @@ static void video_data_json(char *vd, size_t n, const char *mid) {
     "\"frameRate\":%d.0,\"hdrType\":\"%s\",\"height\":%d,\"width\":%d,"
     "%s"
     "\"hfr\":false,\"path\":\"network\",\"pixelAspectRatio\":{\"height\":1,\"width\":1},\"rotation\":\"0\",\"scanType\":\"%s\",\"specificRendering\":\"none\"}}",
-    mid, bits > 0 ? bits : 8000000L, rate, hdr, h, w, col, strstr(scan, "inter") ? "VIDEO_INTERLACED" : "VIDEO_PROGRESSIVE");
+    mid, bits > 0 ? bits : ((w >= 3200 || h >= 1800) ? 45000000L : 8000000L), rate, hdr, h, w, col, strstr(scan, "inter") ? "VIDEO_INTERLACED" : "VIDEO_PROGRESSIVE");
 }
 static void sleep_ms(int ms) { struct timespec t = { ms / 1000, (long)(ms % 1000) * 1000000L }; nanosleep(&t, NULL); }
 static void *bind_plane(void *u) {

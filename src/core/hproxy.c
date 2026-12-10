@@ -24,7 +24,7 @@
 
 /* the streams behind local addresses: a few at a time is plenty (the one playing, the next episode's) */
 #define NENT 8
-typedef struct { unsigned id; char url[4096], req[512], resp[256]; const HpTapOps *tap; void *tapUd; char fin[4096]; int own; } Ent; /* tap: the TV's own bytes looked at as they pass (hproxy_tap_url); fin: where its address led last (redirects), asked straight next time */
+typedef struct { unsigned id; char url[4096], req[512], resp[256]; const HpTapOps *tap; void *tapUd; char fin[4096]; int own, maxQual; } Ent; /* tap: the TV's own bytes looked at as they pass (hproxy_tap_url); fin: where its address led last (redirects), asked straight next time; maxQual: lock HLS master playlists to max resolution & bitrate */
 static Ent ents[NENT]; static int entAt; static unsigned nextId = 1;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int paceN; static double paceLen, paceWall, paceRead; /* (under mu) */
@@ -96,19 +96,101 @@ static int on_body(const unsigned char *p, size_t n, void *ud) { Conn *c = ud; i
    renditions) made one of ours, so each is fetched with the stream's headers too. Before, the playlist came through
    with them and everything it named went straight to its server without: a stream whose server checks them played
    for some channels and not others */
+static long parse_attr_long(const char *tag, const char *key) {
+  const char *p = strstr(tag, key); if (!p) return 0; p += strlen(key);
+  long v = 0; while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; } return v;
+}
+static void parse_attr_res(const char *tag, int *w, int *h) {
+  *w = 0; *h = 0; const char *p = strstr(tag, "RESOLUTION="); if (!p) return;
+  int W = 0, H = 0; if (sscanf(p + 11, "%dx%d", &W, &H) == 2 && W > 0 && H > 0) { *w = W; *h = H; }
+}
+typedef struct { const char *tag; size_t tagLen; const char *uri; size_t uriLen; long long pixels; long bw; } HlsVar;
+static int cmp_var_desc(const void *a, const void *b) {
+  const HlsVar *x = a, *y = b;
+  if (y->pixels != x->pixels) return y->pixels > x->pixels ? 1 : -1;
+  if (y->bw != x->bw) return y->bw > x->bw ? 1 : -1;
+  return 0;
+}
 static void send_playlist(Conn *c, unsigned id) {
-  size_t cap = c->bl * 3 + 65536, o = 0; char *out = malloc(cap); if (!out) return;
+  size_t cap = c->bl * 3 + 65536, o = 0; char *out = malloc(cap);
+  if (!out) { const char *b = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(c->fd, b, strlen(b)); return; }
   char abs[4096], enc[12300];
   #define PUT(s, n) do { size_t _n = (n); if (o + _n < cap) { memcpy(out + o, (s), _n); o += _n; } } while (0)
   #define OURS(u) do { url_resolve(c->base, (u), abs, sizeof abs); pct_enc(abs, enc, sizeof enc); char _p[64]; int _k = snprintf(_p, sizeof _p, "http://127.0.0.1:%d/s/%u/u/", port, id); PUT(_p, (size_t)_k); PUT(enc, strlen(enc)); } while (0)
+  int filterVars = c->e && c->e->maxQual && strstr((const char *)c->buf, "#EXT-X-STREAM-INF:") != NULL;
+  HlsVar *vars = NULL; int nVars = 0, capVars = 0; long long bestPixels = -1; int hasVars = 0;
+  if (filterVars) {
+    /* First pass: collect #EXT-X-STREAM-INF variant blocks so we can pin top resolution + highest bandwidth first */
+    for (char *ln = (char *)c->buf; ln && *ln; ) {
+      char *nl = strchr(ln, '\n'); size_t L = nl ? (size_t)(nl - ln) : strlen(ln); size_t T = L; if (T && ln[T - 1] == '\r') T--;
+      if (T > 18 && !strncmp(ln, "#EXT-X-STREAM-INF:", 18)) {
+        char *nxt = nl ? nl + 1 : NULL;
+        while (nxt && *nxt) {
+          char *nnl = strchr(nxt, '\n'); size_t nL = nnl ? (size_t)(nnl - nxt) : strlen(nxt); size_t nT = nL; if (nT && nxt[nT - 1] == '\r') nT--;
+          if (nT && nxt[0] != '#') {
+            if (nVars == capVars) {
+              int nc = capVars ? capVars * 2 : 16; HlsVar *nv = realloc(vars, (size_t)nc * sizeof *nv);
+              if (!nv) { free(vars); vars = NULL; filterVars = 0; break; }
+              vars = nv; capVars = nc;
+            }
+            char *tmp = malloc(T + 1);
+            if (tmp) {
+              memcpy(tmp, ln, T); tmp[T] = 0;
+              int vw = 0, vh = 0; parse_attr_res(tmp, &vw, &vh);
+              long bw = parse_attr_long(tmp, "BANDWIDTH="); if (!bw) bw = parse_attr_long(tmp, "AVERAGE-BANDWIDTH=");
+              free(tmp);
+              long long px = (long long)vw * (long long)vh;
+              vars[nVars++] = (HlsVar){ ln, T, nxt, nT, px, bw };
+              if (px > bestPixels) bestPixels = px;
+            }
+            ln = nnl ? nnl + 1 : NULL; goto next_scan;
+          }
+          if (!nnl) break;
+          nxt = nnl + 1;
+        }
+      }
+      ln = nl ? nl + 1 : NULL;
+    next_scan:;
+    }
+    if (filterVars && nVars > 1) {
+      qsort(vars, (size_t)nVars, sizeof *vars, cmp_var_desc);
+      hasVars = 1;
+      fprintf(stderr, "[hproxy] pinned HLS master playlist to top quality (%lld px, %ld bps out of %d variants)\n",
+              vars[0].pixels, vars[0].bw, nVars);
+    } else {
+      free(vars); vars = NULL;
+    }
+  }
+  int emittedVars = 0;
   for (char *ln = (char *)c->buf; ln && *ln; ) {
     char *nl = strchr(ln, '\n'); size_t L = nl ? (size_t)(nl - ln) : strlen(ln); size_t T = L; if (T && ln[T - 1] == '\r') T--;
+    if (hasVars && T > 18 && !strncmp(ln, "#EXT-X-STREAM-INF:", 18)) {
+      /* Skip original variant tag + its URI line, and emit only the sorted top-resolution variants once */
+      char *nxt = nl ? nl + 1 : NULL;
+      while (nxt && *nxt) {
+        char *nnl = strchr(nxt, '\n'); size_t nL = nnl ? (size_t)(nnl - nxt) : strlen(nxt); size_t nT = nL; if (nT && nxt[nT - 1] == '\r') nT--;
+        if (nT && nxt[0] != '#') { ln = nnl ? nnl + 1 : NULL; break; }
+        nxt = nnl ? nnl + 1 : NULL; if (!nxt) { ln = NULL; break; }
+      }
+      if (!emittedVars) {
+        emittedVars = 1;
+        for (int i = 0; i < nVars; i++) {
+          if (bestPixels > 0 && vars[i].pixels < bestPixels) continue; /* drop all lower resolutions so TV cannot silently downgrade */
+          PUT(vars[i].tag, vars[i].tagLen); PUT("\n", 1);
+          char saveU = ((char *)vars[i].uri)[vars[i].uriLen]; ((char *)vars[i].uri)[vars[i].uriLen] = 0;
+          OURS(vars[i].uri); PUT("\n", 1);
+          ((char *)vars[i].uri)[vars[i].uriLen] = saveU;
+        }
+      }
+      continue;
+    }
     char save = ln[T]; ln[T] = 0;
     if (T && ln[0] != '#') OURS(ln); /* a variant or a segment */
     else { char *u = strstr(ln, "URI=\""); /* a key, an init section, a rendition */
       if (u) { u += 5; char *q = strchr(u, '"'); if (q) { *q = 0; PUT(ln, (size_t)(u - ln)); OURS(u); *q = '"'; PUT(q, strlen(q)); } else PUT(ln, T); }
       else PUT(ln, T); }
     ln[T] = save; PUT("\n", 1); ln = nl ? nl + 1 : NULL; }
+  free(vars);
   #undef OURS
   #undef PUT
   char head[256]; int k = snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: %zu\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", o);
@@ -281,6 +363,7 @@ static void conv_serve(int fd, unsigned id, const char *path, int head) {
   nm++;
   if (!strncmp(nm, "index.m3u8", 10)) { /* the keyframe index as a VOD playlist */
     int n = c->info.nseg; size_t cap = 256 + (size_t)n * 40; char *pl = malloc(cap); size_t k = 0; double mx = 1;
+    if (!pl) { const char *b = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(fd, b, strlen(b)); conv_unref(c); return; }
     for (int i = 0; i < n; i++) { double d = D->seg_dur(c->src, i); if (d > mx) mx = d; }
     k += snprintf(pl + k, cap - k, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:%d\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n", (int)ceil(mx));
     for (int i = 0; i < n && k < cap; i++) k += snprintf(pl + k, cap - k, "#EXTINF:%.3f,\n%d.ts\n", D->seg_dur(c->src, i), i);
@@ -385,14 +468,17 @@ void hproxy_tap_set(const char *localUrl, const HpTapOps *ops, void *ud) { unsig
   pthread_mutex_lock(&mu); for (int i = 0; i < NENT; i++) if (ents[i].id == id && ents[i].own) { ent_untap(&ents[i]); if (ops && ud) { ents[i].tap = ops; ents[i].tapUd = ud; ops->ref(ud, 1); } } pthread_mutex_unlock(&mu); }
 void hproxy_tap_off(const char *localUrl) { unsigned id; const char *p = localUrl ? strstr(localUrl, "/s/") : NULL; if (!p || sscanf(p, "/s/%u", &id) != 1) return;
   pthread_mutex_lock(&mu); for (int i = 0; i < NENT; i++) if (ents[i].id == id) ent_untap(&ents[i]); pthread_mutex_unlock(&mu); }
-int hproxy_url(const char *url, const char *req, const char *resp, char *out, size_t cap) {
+int hproxy_hls_url(const char *url, const char *req, const char *resp, int maxQual, char *out, size_t cap) {
   if (!start()) { snprintf(out, cap, "%s", url); return 0; }
   pthread_mutex_lock(&mu);
-  Ent *e = NULL; for (int i = 0; i < NENT; i++) if (ents[i].id && !ents[i].own && !strcmp(ents[i].url, url) && !strcmp(ents[i].req, req ? req : "") && !strcmp(ents[i].resp, resp ? resp : "")) e = &ents[i];
-  if (!e) { e = &ents[entAt]; entAt = (entAt + 1) % NENT; ent_untap(e); e->fin[0] = 0; e->own = 0; e->id = nextId++; snprintf(e->url, sizeof e->url, "%s", url); snprintf(e->req, sizeof e->req, "%s", req ? req : ""); snprintf(e->resp, sizeof e->resp, "%s", resp ? resp : ""); }
+  Ent *e = NULL; for (int i = 0; i < NENT; i++) if (ents[i].id && !ents[i].own && ents[i].maxQual == maxQual && !strcmp(ents[i].url, url) && !strcmp(ents[i].req, req ? req : "") && !strcmp(ents[i].resp, resp ? resp : "")) e = &ents[i];
+  if (!e) { e = &ents[entAt]; entAt = (entAt + 1) % NENT; ent_untap(e); e->fin[0] = 0; e->own = 0; e->maxQual = maxQual; e->id = nextId++; snprintf(e->url, sizeof e->url, "%s", url); snprintf(e->req, sizeof e->req, "%s", req ? req : ""); snprintf(e->resp, sizeof e->resp, "%s", resp ? resp : ""); }
   /* the file's name stays at the end: players and the subtitle reader guess the container from it */
   const char *q = strchr(url, '?'), *sl = url; for (const char *p = url; *p && (!q || p < q); p++) if (*p == '/') sl = p + 1;
   size_t nl = q ? (size_t)(q - sl) : strlen(sl); if (nl > 120) nl = 0;
   snprintf(out, cap, "http://127.0.0.1:%d/s/%u/%.*s", port, e->id, (int)nl, sl);
   pthread_mutex_unlock(&mu); return 1;
+}
+int hproxy_url(const char *url, const char *req, const char *resp, char *out, size_t cap) {
+  return hproxy_hls_url(url, req, resp, 0, out, cap);
 }
