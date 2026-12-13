@@ -10,7 +10,7 @@
 
 #define SET_URI "luna://com.webos.settingsservice/setSystemSettings"
 #define GET_URI "luna://com.webos.settingsservice/getSystemSettings"
-#define HBC_EXEC "luna://org.webosbrew.hbchannel.service/exec"
+
 #define SAVED_KEY "picCleanSaved"
 #define MAX_WANTS 8
 
@@ -38,9 +38,10 @@ static cJSON *saved, *toSave;
 static int clearSaved;
 
 const char *picclean_level(void) {
-  const char *v = store_get("noiseClean", "medium");
+  const char *v = store_get("noiseClean", "source");
+  if (!strcmp(v, "source")) return v;
   if (!strcmp(v, "off") || !strcmp(v, "low") || !strcmp(v, "medium") || !strcmp(v, "high")) return v;
-  return "medium";
+  return "source";
 }
 
 static int clean_str(const char *s) {
@@ -65,54 +66,16 @@ static cJSON *direct_call(const char *uri, const char *payload) {
   return j;
 }
 
-static cJSON *via_hbc(const char *uri, const char *payload) {
-  if (!clean_str(payload)) return NULL;
-  char cmd[1600];
-  snprintf(cmd, sizeof cmd, "luna-send -n 1 -f %s '%s'", uri, payload);
-  cJSON *p = cJSON_CreateObject();
-  if (!p) return NULL;
-  cJSON_AddStringToObject(p, "command", cmd);
-  char *ps = cJSON_PrintUnformatted(p);
-  cJSON_Delete(p);
-  char *r = ps ? plat_luna_call(HBC_EXEC, ps, 4000) : NULL;
-  free(ps);
-  if (!r) return NULL;
-  cJSON *j = cJSON_Parse(r);
-  free(r);
-  if (!j) return NULL;
-  const cJSON *rv = cJSON_GetObjectItemCaseSensitive(j, "returnValue");
-  const cJSON *out = cJSON_GetObjectItemCaseSensitive(j, "stdoutString");
-  cJSON *res = (cJSON_IsTrue(rv) && cJSON_IsString(out)) ? cJSON_Parse(out->valuestring) : NULL;
-  cJSON_Delete(j);
-  return res;
-}
-
+/* Use only permissions granted to the running app. A denied request
+   leaves source scoring active without changing the TV's picture mode. */
 static cJSON *luna_call(const char *uri, const char *payload) {
-  int r;
-  pthread_mutex_lock(&mu);
-  r = route;
-  pthread_mutex_unlock(&mu);
-  if (r == 0) return direct_call(uri, payload);
-  if (r == 1) return via_hbc(uri, payload);
-  if (r == 2) return NULL;
-
-  cJSON *o = direct_call(uri, payload);
-  int found;
-  if (ok_of(o)) {
-    found = 0;
-  } else {
-    cJSON_Delete(o);
-    o = via_hbc(uri, payload);
-    found = ok_of(o) ? 1 : 2;
-    if (found == 2) { cJSON_Delete(o); o = NULL; }
+  cJSON *answer = direct_call(uri, payload);
+  if (!strcmp(uri, GET_URI)) {
+    pthread_mutex_lock(&mu);
+    route = ok_of(answer) ? 0 : 2;
+    pthread_mutex_unlock(&mu);
   }
-  pthread_mutex_lock(&mu);
-  route = found;
-  if (found == 2) state = PICCLEAN_BLOCKED;
-  pthread_mutex_unlock(&mu);
-  fprintf(stderr, "[picclean] TV picture service: %s\n",
-    found == 0 ? "direct luna access" : found == 1 ? "via Homebrew Channel" : "blocked on this TV (no root)");
-  return o;
+  return answer;
 }
 
 static int set_one(const char *k, const char *v) {
@@ -149,22 +112,24 @@ static int set_keys(const cJSON *settings, cJSON *appliedOut) {
       }
     }
   }
-  int any = 0;
+  int any = 0, all = 1;
   cJSON_ArrayForEach(x, settings) {
     if (!x->string || !cJSON_IsString(x)) continue;
     char ch[160];
     snprintf(ch, sizeof ch, "%s", x->valuestring);
     int took = 0;
-    for (char *c = strtok(ch, "|"); c && !took; c = strtok(NULL, "|")) {
+    char *save = NULL;
+    for (char *c = strtok_r(ch, "|", &save); c && !took; c = strtok_r(NULL, "|", &save)) {
       if (set_one(x->string, c)) {
         took = 1;
         any = 1;
         if (appliedOut) cJSON_AddStringToObject(appliedOut, x->string, c);
       }
     }
+    if (!took) all = 0;
     if (!took) fprintf(stderr, "[picclean] picture.%s rejected by this TV\n", x->string);
   }
-  return any;
+  return appliedOut ? any : all;
 }
 
 static cJSON *get_picture_keys(const Job *j) {
@@ -188,6 +153,8 @@ static void *stop_job(void *ud) {
   fprintf(stderr, "[picclean] original picture settings %s\n", ok ? "restored" : "restore failed (will retry)");
   if (ok) {
     pthread_mutex_lock(&mu);
+    cJSON_Delete(toSave);
+    toSave = NULL;
     clearSaved = 1;
     if (state == PICCLEAN_APPLIED) state = PICCLEAN_IDLE;
     pthread_mutex_unlock(&mu);
@@ -265,12 +232,12 @@ static void *start_job(void *ud) {
       toSave = cJSON_Duplicate(saved, 1);
       active = 1;
     }
-    state = PICCLEAN_APPLIED;
+    state = changed ? PICCLEAN_APPLIED : PICCLEAN_UNSUPPORTED;
   }
   pthread_mutex_unlock(&mu);
 
   if (stale && keep && cJSON_GetArraySize(keep)) restore_picture(keep);
-  fprintf(stderr, "[picclean] applied level=%s (%d setting(s) adjusted)\n", picclean_level(), changed);
+  fprintf(stderr, "[picclean] %d picture setting(s) adjusted\n", changed);
   cJSON_Delete(keep);
   free(j);
   return NULL;
@@ -346,7 +313,7 @@ void picclean_start(void) {
   playing = 1;
   if (route == 2) { state = PICCLEAN_BLOCKED; pthread_mutex_unlock(&mu); return; }
   const char *lv = picclean_level();
-  if (!strcmp(lv, "off")) { pthread_mutex_unlock(&mu); return; }
+  if (!strcmp(lv, "off") || !strcmp(lv, "source")) { pthread_mutex_unlock(&mu); return; }
   int go = !active;
   unsigned g = go ? ++gen : gen;
   pthread_mutex_unlock(&mu);
@@ -392,13 +359,13 @@ void picclean_tick(void) {
   pthread_mutex_lock(&mu);
   cJSON *s = toSave;
   toSave = NULL;
-  int clr = clearSaved;
+  int clr = clearSaved && !active;
   clearSaved = 0;
   pthread_mutex_unlock(&mu);
   if (s) {
     store_set_node(SAVED_KEY, s);
     store_flush();
-  } else if (clr && !active) {
+  } else if (clr) {
     store_remove(SAVED_KEY);
     store_flush();
   }
@@ -426,7 +393,8 @@ int picclean_state(void) {
 const char *picclean_status_text(void) {
   if (!strcmp(picclean_level(), "off")) return T("Off: TV picture settings unchanged");
   int st = picclean_state();
-  if (st == PICCLEAN_BLOCKED) return T("Clean source filter active; TV picture controls require root");
+  if (!strcmp(picclean_level(), "source") || st == PICCLEAN_BLOCKED || st == PICCLEAN_UNSUPPORTED)
+    return T("Clean source selection only");
   if (st == PICCLEAN_APPLIED) return T("TV noise, grain & speckle reduction active during playback");
   return T("Reduces grain, speckles & compression noise while choosing cleaner 4K sources");
 }

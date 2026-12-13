@@ -100,6 +100,8 @@ static Ctx *cur; static pthread_mutex_t gmu = PTHREAD_MUTEX_INITIALIZER;
    copy still can), its size taken from the player before the first decode so not even one is risked. */
 #define SP_BIG_PX (1920L * 1088L * 11 / 10)
 static volatile int spMemLvl, spHold;
+/* Preview workers must never dereference the current film's retiring context. */
+static int prepAllowed;
 void sp_mem_level(int lvl) { spMemLvl = lvl; }
 /* a conversion opening (DTS, Dolby Vision): nothing read or made beside it but the finger's pictures until its stream
    plays (a one-core Samsung spent 6 s of its core on 28 pictures while the converter needed it, and the film never came) */
@@ -192,7 +194,10 @@ static int may_fill(Ctx *c, double now) { /* the film first, always: no fill whi
 #else
   if (now < c->fillUntil || now - c->playSince < 2) return 0; /* (a TV: 2 s of play after a seek, then the buffer decides) */
 #endif /* (playing without a stall first: 2 s on a roomy link, 10 s otherwise; after a stall, a while longer) */
-  if (c->ahead < 0) { Ctx *p = c->prep == 1 ? cur : NULL; return !(p && (p->buffering || (p->ahead >= 0 && p->ahead < 18))); } /* (nothing plays it: a download, or the next episode, made only while the one playing has a good buffer) */
+  if (c->ahead < 0) {
+    if (c->prep == 2) return 1;
+    return c->prep == 1 && __atomic_load_n(&prepAllowed, __ATOMIC_RELAXED);
+  }
   if (c->ahead < c->prevAhead - 2) { c->steadySince = 0; c->backUntil = now + 10; return 0; } /* (the buffer draining: the readers step back) */
 #ifdef SB_PHONE
   double need = c->tight || c->heavy ? 27 : 18; /* (seconds buffered: the player keeps at most 30) */
@@ -220,7 +225,7 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
     double now = mono(); int focus = 0, k = room ? pick(c, &focus) : -1; if (room) c->exhausted = k < 0 && c->tier == 0 && !c->partial;
     if (!focus && c->capBytes > 0 && c->bytes >= c->capBytes) { static int said; if (!said) { said = 1; fprintf(stderr, "[seekprev] %ld MB read: no more background fill for this film (the finger still gets its pictures)\n", c->bytes >> 20); } k = -1; }
     int rcap = c->paused ? 4 : c->tor ? 3 : c->roomy ? 3 : 1; /* (playing: few readers beside the film; paused: more) */
-    int ok = k >= 0 && me < c->lanes && me < rcap && now >= c->backUntil && (focus || may_fill(c, now)) && !(c->focusOn && !focus && me > 0) && !(c->got < 48 && (c->buffering || c->paused) && me > 0); /* (the film still loading: one reader only) */ /* (the finger down: only one reader goes on filling) */
+    int ok = k >= 0 && me < c->lanes && me < rcap && now >= c->backUntil && (focus || may_fill(c, now)) && !(c->focusOn && !focus && me > 0) && !((c->buffering || (c->got < 48 && c->paused)) && me > 0); /* (the film still loading: one reader only) */ /* (the finger down: only one reader goes on filling) */
     if (!ok) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 200000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&c->cv, &c->mu, &ts); continue; }
     long cap = sp_metered && sp_metered() ? METER_CAP : WIFI_CAP;
     /* a batch: this one and the next ones the plan wants, all in one request, when the server answers that way */
@@ -441,7 +446,7 @@ int sp_fetch_key(MkvSession *m, int k, long maxBytes, unsigned char **frame, lon
 
 /* ---- the player's side ---- */
 int sp_torrents(void) { return prev_enabled() && !strcmp(store_get("seekPreviewsTorrent", "false"), "true"); }
-static void ctx_close(void) { spHold = 0; /* (the film gone: no conversion of it to wait for) */ pthread_mutex_lock(&gmu); Ctx *c = cur; cur = NULL; pthread_mutex_unlock(&gmu); if (!c) return;
+static void ctx_close(void) { __atomic_store_n(&prepAllowed, 0, __ATOMIC_RELAXED); spHold = 0; /* (the film gone: no conversion of it to wait for) */ pthread_mutex_lock(&gmu); Ctx *c = cur; cur = NULL; pthread_mutex_unlock(&gmu); if (!c) return;
   pthread_mutex_lock(&c->mu); if (!c->partial || c->tor) cache_save(c); c->stop = 1; pthread_cond_broadcast(&c->cv);
   fprintf(stderr, "[seekprev] closed: %d pictures, %d none, %ld KB read in %.0f s, %.0f ms CPU each\n", c->got, c->fails, c->bytes / 1024, mono() - c->t0, c->meanMs); pthread_mutex_unlock(&c->mu); ctx_drop(c);
   for (int i = 0; i < NTEX; i++) texKA[i] = -1; shownK = -1; }
@@ -519,6 +524,7 @@ static void ctx_state(Ctx *c, double pos, double dur, double ahead, int bufferin
   if (ahead > c->maxAhead) c->maxAhead = ahead; if (buffering) c->seekAt = now > c->seekAt ? fmax(c->seekAt, now - 2) : c->seekAt;
   pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->mu); }
 void sp_player_tick(MkvSession *m, const char *key, int partial, int live, double pos, double dur, double ahead, int buffering, int paused) {
+  __atomic_store_n(&prepAllowed, m && !live && !buffering && ahead >= 18, __ATOMIC_RELAXED);
   if (!(dur > 60) && m) { int nk = mkv_key_count(m); double lt = 0; if (nk >= 4 && mkv_key_time(m, nk - 1, &lt) && lt > 60) dur = lt + 5; } /* (the player not playing yet: the film's length from its last keyframe, so the pictures start as soon as the index is in) */
   if (m && !live && !partial && prev_enabled() && lib_ready() && mkv_key_count(m) < 4) warm_start(m,
 #ifdef SB_PHONE

@@ -74,6 +74,23 @@ int main(void) {
   const Stream *p3 = best_pick(list3, 2, 110.0, &c4k, 100.0, &r3);
   assert(p3 == &sClean);
 
-  printf("quality tests passed: maxQuality true 4K & clean-source scoring OK\n");
+  /* Prefer a sustainable 4K file, then restore the remux on a faster link. */
+  Stream light = mk("Direct", "Movie.2160p.WEB-DL.HEVC.DDP5.1", "https://cdn/light.mkv", 0);
+  light.size = 12000000000LL;
+  s4kRemux.size = 75000000000LL;
+  const Stream *tier[] = { &s4kRemux, &light };
+  assert(best_pick(tier, 2, 120, &c4k, 35, &r1) == &light);
+  assert(best_pick(tier, 2, 120, &c4k, 150, &r1) == &s4kRemux);
+  assert(best_pick(tier, 2, 120, &c4k, 10, &r1) == &light);
+  assert(best_pick(tier, 2, 120, &c4k, 0, &r1) == &s4kRemux);
+
+  /* DV Profile 5 has no compatible base layer on a non-DV TV. */
+  TvCaps sdr = { 2160, 0, 0, 0, 0, 0 };
+  Stream dv5 = mk("Direct", "Movie.2160p.DV.P5.HEVC", "https://cdn/dv.mkv", 0);
+  const Stream *dv[] = { &dv5, &s1080p };
+  assert(best_pick(dv, 2, 120, &sdr, 100, &r1) == &s1080p);
+  assert(best_pick(dv, 2, 120, &c4k, 100, &r1) == &dv5);
+
+  printf("quality tests passed: resolution, clean source, bandwidth and DV fallback\n");
   return 0;
 }

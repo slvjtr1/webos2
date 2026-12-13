@@ -733,7 +733,7 @@ static void feat_go(Board *b, int step) { int n = b->nfeat; if (!n) return; b->s
 static int first_visible_row(Board *b, int from, int dir) { for (int i = from; i >= 0 && i < b->n; i += dir) if (!b->rows[i].hidden && !b->rows[i].closing && !b->rows[i].shelved) return i; return -1; }
 
 /* ---- the hero ---- */
-static void hero_soon(Board *b, int ms) { b->heroAt = app_now() + ms / 1000.0; b->heroPending = 1;
+static void hero_soon(Board *b, int ms) { b->heroAt = app_now() + (ms > 80 ? 80 : ms) / 1000.0; b->heroPending = 1;
   const Item *it = focused_of(b); if (it) { char pu[512], lu[512]; accent_tint_fetch(it->id, sb_poster_of(it, pu, sizeof pu), sb_logo_of(it, lu, sizeof lu)); } }
 static Item *item_at(Board *b, int row, int col) {
   if (row == FEAT_ROW) return col < b->nfeat ? &b->feat[col] : NULL; /* a spotlight title */
@@ -862,7 +862,7 @@ static void hero_apply(Board *b) {
   int again = b->heroSet && b->heroShown && !strcmp(b->hero.id, it->id) && b->heroPhase == HP_IDLE && b->heroSpot == spotLike(b); /* back from its page: it is already there */
   char bgu[512], pu[512]; sb_bg_mid(it, bgu, sizeof bgu); sb_poster_of(it, pu, sizeof pu);
   int fast = b->fastBg; b->fastBg = 0; /* entering a board: show its backdrop right away */
-  float idle = app_idle(), rest = b->kind == 0 && style_shown() ? 0.22f : 0.4f; int delay = (app_splash_done && !fast) ? (int)((rest - idle) * 1000) : 0; if (delay < 0) delay = 0;
+  float idle = app_idle(), rest = 0.12f; int delay = (app_splash_done && !fast) ? (int)((rest - idle) * 1000) : 0; if (delay < 0) delay = 0;
   bg_set(bgu, delay, pu); /* shown ~0.4 s after the last move (Home's other layouts: 0.22 s; Unfold draws it in its unit, the page itself flat) */
   if (spotOn(b) && b->nfeat) { char lu[512]; accent_scope(it->id, pu, sb_logo_of(it, lu, sizeof lu)); snprintf(b->scoped, sizeof b->scoped, "%s", it->id); } /* the spotlight wears each title's colours; its dot moves in the same moment */
   { int sp = spotLike(b) && b->nfeat; meta_ask(b, sp ? FEAT_ROW : b->rowIdx, sp ? b->featIdx % b->nfeat : b->rows[b->rowIdx].col); }
@@ -903,7 +903,7 @@ static void hero_tick(Board *b, float dt) {
     if (lu[0] && !logo) img_get(lu, 520, 175, NULL);
     if (loc && logo && meta) { const TmdbLoc *L = tmdb_loc(it->type, it->id, 1); meta = desc_ready(b, L && L->overview && L->overview[0] ? L->overview : it->description); } /* its lines rasterised while it is invisible */
     if (hero_live(it)) { if (el >= b->heroFo + 0.01 && (logo || el >= 1.5)) { b->heroPhase = HP_IDLE; hero_put(b); } return; } /* a channel: its logo only */
-    if (el >= b->heroFo + 0.01 && ((loc && logo && meta) || el >= 0.45)) { b->heroPhase = HP_IDLE; hero_put(b); } /* the fade-out is over first */
+    if (el >= b->heroFo + 0.01 && ((loc && logo && meta) || el >= 0.22)) { b->heroPhase = HP_IDLE; hero_put(b); } /* the fade-out is over first */
     return;
   }
   if (b->heroPhase == HP_IDLE && b->heroShown) { hero_ahead(b);
@@ -1774,7 +1774,7 @@ static uint32_t lay_theme(Board *b) {
   const Item *it = b->heroSet ? &b->viewIt : NULL; double t = app_now(); float dt = at > 0 ? (float)(t - at) : 0; at = t; if (dt > 0.1f) dt = 0.1f;
   int dyn = accent_dynamic() && !(b->kind == 0 && ED.on && ED.cat == C_COLOUR); uint32_t c[4], l[4]; /* (the studio's Colour stop: the accent itself, which previews each choice) */
   if (dyn && it && it->id[0] && !live_type(it->type) && strcmp(it->id, LIVE_ALL_ID)) { char pu[512], lu[512];
-    if (accent_tints(it->id, sb_poster_of(it, pu, sizeof pu), sb_logo_of(it, lu, sizeof lu), c, l, NULL) == 1) want = (strcmp(store_get("accent", "logo"), "logo") ? c[0] : l[0]) | 0xff000000u; }
+    if (accent_tints(it->id, sb_poster_of(it, pu, sizeof pu), sb_logo_of(it, lu, sizeof lu), c, l, NULL) == 1) want = (strcmp(store_get("accent", "graphite"), "logo") ? c[0] : l[0]) | 0xff000000u; }
   else want = ACC | 0xff000000u;
   ltNow = col_mix(ltNow, want, fminf(1, dt * (dyn ? 3.5f : 12))); return ltNow; } /* (a chosen accent already fades by itself: followed closely) */
 static void lay_tint(Board *b, float a) {
@@ -2527,13 +2527,13 @@ int homeedit_keeps_trailer(int key) { if (!ED.on || ED.arr || ED.confirm || ED.c
 /* the previews: the focused choice shown in place of the kept one (Layout: once the focus has rested 180 ms) */
 static void st_previews(Board *b) {
   static char seenAcc[24], seenClk[8], seenScope[SB_ID]; const char *want = NULL;
-  if (!ED.on) { snprintf(seenAcc, sizeof seenAcc, "%s", store_get("accent", "logo")); snprintf(seenClk, sizeof seenClk, "%s", store_get("clockFormat", "24")); seenScope[0] = 0; return; } /* (closed: the rest of the app's own; closing put the kept values back) */
+  if (!ED.on) { snprintf(seenAcc, sizeof seenAcc, "%s", store_get("accent", "graphite")); snprintf(seenClk, sizeof seenClk, "%s", store_get("clockFormat", "24")); seenScope[0] = 0; return; } /* (closed: the rest of the app's own; closing put the kept values back) */
   if (ED.on && ED.inCard && !ED.confirm && !ED.arr && ED.sel < SL.n) { const SItem *t = &SL.it[ED.sel]; if ((t->kind == IK_OPT || t->kind == IK_SW || t->kind == IK_TILE) && t->val) want = t->val; }
   for (int c = 0; c < NCATS; c++) { if (!CAT_KEY[c]) continue; const char *w = c == ED.cat ? want : NULL;
     if (c == C_LAYOUT && w && app_now() - ED.restAt < 0.18) continue; /* (quick browsing never re-flows Home) */
     store_preview(CAT_KEY[c], w); }
   /* the accent: a swatch at once (0.24 s); the dynamic ones with the colours of the title Home is on */
-  const char *a = store_get("accent", "logo"); const Item *it = focused_of(b); int dyn = ED.on && want && ED.cat == C_COLOUR && accent_dynamic() && it; char sc[SB_ID]; snprintf(sc, sizeof sc, "%s", dyn ? it->id : "");
+  const char *a = store_get("accent", "graphite"); const Item *it = focused_of(b); int dyn = ED.on && want && ED.cat == C_COLOUR && accent_dynamic() && it; char sc[SB_ID]; snprintf(sc, sizeof sc, "%s", dyn ? it->id : "");
   if (strcmp(a, seenAcc) || strcmp(sc, seenScope)) { snprintf(seenAcc, sizeof seenAcc, "%s", a); snprintf(seenScope, sizeof seenScope, "%s", sc);
     if (dyn) { char pu[512], lu[512]; accent_scope(it->id, sb_poster_of(it, pu, sizeof pu), sb_logo_of(it, lu, sizeof lu)); } else accent_scope(NULL, NULL, NULL); }
   const char *cf = store_get("clockFormat", "24"); if (strcmp(cf, seenClk)) { int first = !seenClk[0]; snprintf(seenClk, sizeof seenClk, "%s", cf); if (!first) { app_clock_refresh(); if (ED.on) app_clock_flash(); } } }

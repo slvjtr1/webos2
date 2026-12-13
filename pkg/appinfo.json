@@ -1,6 +1,6 @@
 {
   "id": "tv.stremioorigin.app",
-  "version": "2.3.1",
+  "version": "2.4.0",
   "vendor": "Stremio Origin",
   "type": "native",
   "main": "stremioorigin",
@@ -9,8 +9,8 @@
   "largeIcon": "largeIcon.png",
   "bgImage": "bgImage.png",
   "imageForRecents": "imageForRecents.png",
-  "bgColor": "#0c0b11",
-  "iconColor": "#1a1430",
+  "bgColor": "#05080c",
+  "iconColor": "#05080c",
   "resolution": "1920x1080",
   "requiredPermissions": ["all", "settings.query", "systemconfig.query", "application.launcher", "physicaldevice.query"],
   "nativeLifeCycleInterfaceVersion": 2

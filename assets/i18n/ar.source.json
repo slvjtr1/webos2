@@ -1,0 +1,10 @@
+{
+  "Source selection": "اختيار المصدر",
+  "Quick start": "بدء سريع",
+  "Wait for more sources": "انتظار المزيد من المصادر",
+  "Quick start can play a suitable full-resolution direct stream while slower addons are still responding": "يبدأ التشغيل عند العثور على مصدر مباشر مناسب بدقة التلفزيون الكاملة دون انتظار رد كل الإضافات",
+  "Prefer the highest supported resolution and a bitrate your connection can sustain": "تفضيل أعلى دقة يدعمها التلفزيون بمعدل نقل يناسب سرعة الاتصال",
+  "Source only": "المصدر فقط",
+  "Source only favors cleaner encodes and leaves TV picture settings alone": "يفضّل خيار «المصدر فقط» نسخًا أنقى ويحافظ على إعدادات صورة التلفزيون",
+  "Clean source selection only": "اختيار مصدر أنقى فقط"
+}

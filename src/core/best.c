@@ -238,7 +238,7 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
     if (has_word(l, "upscale") || has_word(l, "upscaled")) sc -= 25;
   }
   if (hd[0]) sc += c->hdr ? (maxQ ? 18 : 12) : -10;
-  int dv = has_word(l, "dv") || has_word(l, "dovi") || has_word(l, "dolby vision"); if (dv) sc += c->dv ? (maxQ ? 26 : 20) : (strstr(l, "hdr") ? -5 : -30); /* the TV's own Dolby Vision first; without it the HDR base plays */
+  int dv = has_word(l, "dv") || has_word(l, "dv5") || has_word(l, "dovi") || has_word(l, "dolby vision"); if (dv) sc += c->dv ? (maxQ ? 26 : 20) : (strstr(l, "hdr") ? -5 : -30); /* the TV's own Dolby Vision first; without it the HDR base plays */
   int dm = best_dts_mode(), dts = dm != 2 && strstr(au, "DTS") != NULL, thd = strstr(au, "TrueHD") != NULL, cdts = dm == 1 ? 0 : c->dts; /* DTS: Off, neither favoured nor avoided; Convert, it will be; Auto, what was found out */
   /* In maxQuality mode, DTS/TrueHD convert on-device without touching 4K video, so don't let mute demote a Remux below compressed tracks */
   int mute = maxQ ? 0 : (((dts && !cdts && dm != 1) || (thd && !c->truehd)) && !other_audio(l)); /* nothing else named: the sound is the one this TV can't decode (DTS set to Convert: it will be) */
@@ -246,14 +246,15 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
   else if (dts || thd) sc -= maxQ ? 4 : 45;            /* the file's other tracks have to stand in */
   else if (!strcmp(a0, "EAC3")) sc += 14; else if (!strcmp(a0, "AC3")) sc += 12; else if (!strcmp(a0, "AAC")) sc += 8; else if (!strcmp(a0, "Opus") || !strcmp(a0, "FLAC")) sc -= 15;
   if (strstr(au, "Atmos")) sc += 6;
-  int nodec = 0; if (has_word(l, "av1") && !c->av1) { sc -= 200; nodec = 1; } /* nothing to fall back to: the picture won't decode */
+  int nodec = dv && !c->dv && !strstr(l, "hdr") &&
+      (has_word(l, "dv5") || strstr(l, "profile 5") || has_word(l, "p5")); if (has_word(l, "av1") && !c->av1) { sc -= 200; nodec = 1; } /* nothing to fall back to: the picture won't decode */
   { int ten = has_word(l, "10bit") || strstr(l, "10 bit") || has_word(l, "hi10") || has_word(l, "hi10p"), hevc = has_word(l, "x265") || has_word(l, "hevc") || has_word(l, "h265") || strstr(l, "h 265");
     int avc = has_word(l, "x264") || has_word(l, "h264") || strstr(l, "h 264") || has_word(l, "avc");
     if ((has_word(l, "hi10") || has_word(l, "hi10p") || (ten && avc)) && !hevc) return 0; /* 10-bit H.264 (Hi10P, common in anime): no TV's decoder takes it, the player only fails */
     if (hevc && ten && best_fmt_avoided(FMT_HEVC10)) return 0; /* (HEVC 10-bit this TV refused twice) */
     if (cleanS && hevc && ten) sc += 14; } /* 10-bit HEVC resists banding and block noise */
   sc += lang_score(t, l); /* the user's languages (settings) */
-  double mb = size_mb(t), need = mb ? mb * 8 / (dur * 60) : by_res(rr, 22, 12, 8, 4, 2);
+  double mb = s->size > 0 ? s->size / 1e6 : size_mb(t), need = mb ? mb * 8 / (dur * 60) : by_res(rr, 22, 12, 8, 4, 2);
   if (mb) {
     sc += fmin(maxQ ? 36 : 18, need / by_res(rr, maxQ ? 35 : 20, 10, 6, 3, 1.5) * (maxQ ? 16 : 8)); /* more bitrate for the same picture: better */
     if (cleanS && need < by_res(rr, 12.0, 6.0, 3.5, 1.8, 0.9)) sc -= 25; /* low-bitrate re-encodes carry visible noise/blocking */
@@ -355,7 +356,13 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
     for (int i = 0; i < m; i++) {
       if (tk[i] != cur) continue;
       if (maxQ && !rs[i].s->p2p) {
-        if (!best || rs[i].sc > best->sc) best = &rs[i];
+        /* Within the same resolution prefer an encode the measured link can sustain. */
+        int fits = mbps <= 0 || rs[i].need * 1.15 <= rs[i].cap;
+        int currentFits = best && (mbps <= 0 || best->need * 1.15 <= best->cap);
+        int lighter = best && !fits && !currentFits && rs[i].need != best->need;
+        if (!best || fits > currentFits || (fits == currentFits &&
+            (lighter ? rs[i].need < best->need : rs[i].sc > best->sc)))
+          best = &rs[i];
       } else if (rs[i].need * (rs[i].s->p2p ? 1.6 : 1.15) <= rs[i].cap && (!best || rs[i].mute < best->mute || (rs[i].mute == best->mute && rs[i].sc > best->sc))) {
         best = &rs[i];
       }
@@ -378,7 +385,7 @@ int best_clean_source(void) { const char *e = getenv("SB_CLEAN_SOURCE"); return 
 #ifndef SB_BEST_PURE
 int best_on(void) { return !strcmp(store_get("autoBest", "false"), "true"); }
 int best_max_quality(void) { return strcmp(store_get("maxQuality", "max"), "balanced") != 0; }
-int best_clean_source(void) { return strcmp(store_get("noiseClean", "medium"), "off") != 0; }
+int best_clean_source(void) { return strcmp(store_get("noiseClean", "source"), "off") != 0; }
 int best_dur(const cJSON *meta, const char *type) {
   const cJSON *rt = meta ? cJSON_GetObjectItemCaseSensitive(meta, "runtime") : NULL; char b[64] = "";
   if (cJSON_IsString(rt) && rt->valuestring) snprintf(b, sizeof b, "%s", rt->valuestring); else if (cJSON_IsNumber(rt)) snprintf(b, sizeof b, "%g", rt->valuedouble);
@@ -599,14 +606,15 @@ static void speed_landed(int ok, double mbps) {
 }
 
 /* ---- choosing for Play ------------------------------------------------------------------------------- */
-/* The player's title art comes up at once and stays while the addons answer. All answered: chosen at once; some
+/* Quick Start can take a suitable direct source after 1.25 s. All answered: chosen at once; some
    still answering: up to 10 s for them all (most answer in 1-3 s), then the best of what came; with nothing usable
    by then, the first usable one that comes, up to 30 s. One quiet line says what it waits for. */
 static unsigned long long skipped[24]; static int nSkipped;
+void best_reset_skips(void) { nSkipped = 0; }
 static unsigned long long url_hash(const char *u) { unsigned long long h = 1469598103934665603ull; for (; *u; u++) { h ^= (unsigned char)*u; h *= 1099511628211ull; } return h; }
 void best_skip(const char *url) { if (url && *url) skipped[nSkipped++ % 24] = url_hash(url); }
 static int was_skipped(const Stream *s) { unsigned long long h = url_hash(s->url); for (int i = 0; i < nSkipped && i < 24; i++) if (skipped[i] == h) return 1; return 0; }
-static struct { unsigned tok; int on, done, fin, wait, said3, t12, t30, dur; double t0; char type[16], vid[SB_VID]; Stream *all; int n, cap; BestStatusCb status; BestDoneCb cb; void *ud; } F;
+static struct { unsigned tok; int on, done, fin, wait, said3, t12, t30, dur; int quick, evaluated; double t0; char type[16], vid[SB_VID]; Stream *all; int n, cap; BestStatusCb status; BestDoneCb cb; void *ud; } F;
 static void flow_end(void) { F.on = 0; free(F.all); F.all = NULL; F.n = F.cap = 0; }
 static void say(void) {
   if (!F.on || F.fin || !F.status) return; int slow = F.wait > 0 && app_now() - F.t0 > 2.8; char t[256], n[16]; /* only when it takes a while: some addons are slow */
@@ -618,12 +626,32 @@ static void say(void) {
 static void decide(int force) {
   if (!F.on || F.fin) return;
   double el = app_now() - F.t0;
-  if (!F.done && !force && el < 10) return;
+  /* Addon lookup and TV probing run together. Allow a bounded cold probe. */
+  if (!best_caps() && el < 3) return;
+  int early = !F.done && !force && el < 10;
+  if (early && (!F.quick || el < 1.25 || F.n == F.evaluated)) return;
+  F.evaluated = F.n;
   const Stream **l = F.n ? malloc(F.n * sizeof *l) : NULL;
-  if (F.n && !l) return;
+  if (F.n && !l) {
+    BestDoneCb cb = F.cb;
+    void *ud = F.ud;
+    flow_end();
+    if (cb) cb(NULL, NULL, ud);
+    return;
+  }
   int nl = 0; for (int i = 0; i < F.n; i++) if (!was_skipped(&F.all[i])) l[nl++] = &F.all[i]; /* never one that just failed */
   BestRate r; const Stream *b = best_pick(l, nl, F.dur, NULL, -1, &r); free(l);
-  if (!b) { if (!F.done && el < 30) return; F.fin = 1; BestDoneCb cb = F.cb; void *ud = F.ud; fprintf(stderr, "[best] nothing suits this TV (%d streams)\n", F.n); flow_end(); if (cb) cb(NULL, NULL, ud); return; }
+  if (early) {
+    if (!b || b->p2p || r.nodec || r.mute) return;
+    const TvCaps *capsNow = best_caps();
+    if (!capsNow || !capsNow->maxRes) return;
+    char label[2048];
+    best_stream_info(b, label, sizeof label);
+    if (res_n(best_res_of(label)) != capsNow->maxRes) return;
+    if (best_net_mbps() > 0 && r.need * 1.15 > r.cap) return;
+  }
+  if (!b) { if (!F.done && !force && el < 30) return; F.fin = 1; BestDoneCb cb = F.cb; void *ud = F.ud; fprintf(stderr, "[best] nothing suits this TV (%d streams)\n", F.n); flow_end(); if (cb) cb(NULL, NULL, ud); return; }
+  fprintf(stderr, "[best] selected in %.2f s (%d sources, %d pending)\n", el, F.n, F.wait);
   F.fin = 1; char info[2048]; best_stream_info(b, info, sizeof info); if (strlen(info) > 160) info[160] = 0; fprintf(stderr, "[best] %s | %s\n", r.sum, info);
   if (F.status) F.status(r.sum, F.ud);
   Stream pick = *b; r.s = &pick; BestDoneCb cb = F.cb; void *ud = F.ud; flow_end(); if (cb) cb(&pick, &r, ud);
@@ -643,15 +671,22 @@ static void on_part(StreamGroup *g, int gi, void *ud) {
 }
 static void on_ans(int pending, int count, void *ud) { (void)count; if ((unsigned)(uintptr_t)ud != F.tok) return; F.wait = pending; say(); }
 static void on_done(int total, void *ud) { (void)total; if ((unsigned)(uintptr_t)ud != F.tok || !F.on) return; F.done = 1; decide(1); }
-static void on_caps(const TvCaps *c, void *ud) { (void)c; if (!F.on || (unsigned)(uintptr_t)ud != F.tok) return; sb_streams_ex(F.type, F.vid, on_part, on_done, on_ans, ud); }
+static void on_caps(const TvCaps *c, void *ud) {
+  (void)c;
+  if (!F.on || (unsigned)(uintptr_t)ud != F.tok) return;
+  F.evaluated = 0;
+  if (F.done) decide(1);
+}
 unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud) {
   static unsigned tokN; flow_end(); memset(&F, 0, sizeof F);
   { const char *au = store_get("defaultAudioTrack", ""), *su = store_get("subsLang", ""); best_set_langs(au, su); } /* the user's audio and subtitle languages, for this choice */
   F.tok = ++tokN; F.on = 1; F.wait = -1; F.t0 = app_now(); F.dur = durMin > 0 ? durMin : 100; F.status = status; F.cb = done; F.ud = ud;
   snprintf(F.type, sizeof F.type, "%s", type); snprintf(F.vid, sizeof F.vid, "%s", vid);
   unsigned tok = F.tok; say();
+  F.quick = strcmp(store_get("sourceStart", "quick"), "full") != 0;
   best_caps_probe(on_caps, (void *)(uintptr_t)tok);
-  return tok;
+  sb_streams_ex(F.type, F.vid, on_part, on_done, on_ans, (void *)(uintptr_t)tok);
+  return F.on && F.tok == tok ? tok : 0;
 }
 void best_choose_cancel(unsigned tok) { if (F.on && F.tok == tok) flow_end(); }
 
@@ -663,6 +698,7 @@ void best_tick(void) {
   if (sr) speed_landed(sok, mb);
   if (F.on) { double el = app_now() - F.t0;
     if (!F.said3 && el >= 3) { F.said3 = 1; say(); }
+    if (F.done || (F.quick && F.n != F.evaluated && el >= 1.25 && el < 10)) decide(0);
     if (F.on && !F.t12 && el >= 10.1) { F.t12 = 1; decide(0); }
     if (F.on && !F.t30 && el >= 30.1) { F.t30 = 1; decide(1); } }
 }

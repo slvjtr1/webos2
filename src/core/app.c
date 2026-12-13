@@ -169,7 +169,7 @@ static const uint32_t ACCENTS[18][4] = {
   { 0x0ea5e9, 0x7dd3fc, 0xbae6fd, 0x0369a1 },
   { 0x3b82f6, 0x93b4ff, 0xc4d6ff, 0x1d4ed8 },
   { 0x6366f1, 0xa5b4fc, 0xc7d2fe, 0x4338ca },
-  { 0x9aa3b5, 0xd3d8e2, 0xeef0f4, 0x525a6c } }; /* (round the wheel, then graphite: a cool glassy grey; purple, the first, is the dynamic modes' default) */
+  { 0xe0f5ff, 0xf5fbff, 0xc7e8f5, 0x3b5364 } };
 #define ACC_DEFAULT ACCENTS[0]
 const uint32_t *settings_accent_rgb(int i) { return ACCENTS[i < 0 ? 0 : i > 17 ? 17 : i]; }
 static const uint32_t TINT_GREY[4] = { 0x9aa6bd, 0xc1c9d8, 0xe1e5ee, 0x5d6880 };
@@ -193,7 +193,7 @@ static void accent_tick(float dt) {
   ACC = col_mix(accFrom[0], accTo[0], k); ACC2 = col_mix(accFrom[1], accTo[1], k); ACC3 = col_mix(accFrom[2], accTo[2], k); ACC_D = col_mix(accFrom[3], accTo[3], k); ACC_FG = col_mix(accFrom[4], accTo[4], k);
 }
 uint32_t acc_a(float a) { return col_alpha(ACC, a); }
-static const char *accent_mode(void) { const char *a = store_get("accent", "logo"); if (!strcmp(a, "duo")) a = "adaptive"; return a; }
+static const char *accent_mode(void) { const char *a = store_get("accent", "graphite"); if (!strcmp(a, "duo")) a = "adaptive"; return a; }
 int accent_dynamic(void) { const char *a = accent_mode(); return !strcmp(a, "adaptive") || !strcmp(a, "logo"); }
 static const uint32_t *fixed_accent(void) { const char *a = accent_mode(); for (int i = 0; i < 18; i++) if (!strcmp(a, ACCENT_KEYS[i])) return ACCENTS[i]; return ACCENTS[0]; }
 /* a swatch made usable as an accent: its own hue and character, lightness/saturation brought into range */
@@ -355,7 +355,7 @@ static int clockLiquid; /* the bar's own clock: its glass bends the backdrop (th
 static void lg_glass(float x, float y, float w, float h, float r, uint32_t tint, float k);
 static int lgSeed; /* the next piece's own timing (0 capsule, 1-2 the circles, 3 the clock, 4-5 the studio's rail and card), then 0 again */
 static float lgPushX, lgPushY, lgBase[4]; /* the next piece is taking up an edge push (its units; its rest shape), then none again */
-static float lg_drift_at(float ph);
+
 /* the face of the one watching sits in the clock's glass (the top bar's clock only, with profiles): its slot */
 static float edKick, edKickDir; /* Edit Home: a change just made to the Home shown (a size, a layout, a row moved, hidden or shown, a reset): the capsule's light answers it, 1 then fading (0.9 s), its way: -1 back, +1 on */
 void app_edit_kick(float dir, float amt) { if (amt > edKick) edKick = amt; edKickDir = dir < 0 ? -1 : 1; }
@@ -383,8 +383,10 @@ void app_clock_draw(float right, float y, float alpha) {
   float ease = ease_apply(EASE_CSS_EASE, bar ? ff.v : 0); float nameW = wf ? nmW * ease : 0; if (bar) clockNameW = nameW;
   int nd = wf && bar && topNav.active && topNav.idx == NAV_FACE; float fpx = 0, fpw = 0, fpy = 0, fph = 0;
   { float ext = wf ? CLOCK_FACE + CLOCK_IN + nameW : 0, ph = CLOCK_PH, pw = W + 2 * CLOCK_PAD + ext, px = x0 - CLOCK_PAD - (app_rtl() ? 0 : ext), py = clockLiquid ? 50 - ph / 2 : y + text_line_height(CLOCK_PX) / 2 - ph / 2; /* (the bar's: on the bar's own line, as the left pill and the tabs are) */ /* a glass pill behind it, the bar's circles' sister (with profiles, the face in it too) */
-    if (nd) lg_squish(&px, &py, &pw, &ph, nudge_x(&topNav.nudge), nudge_y(&topNav.nudge));
-    if (clockLiquid) { lgSeed = 3; lg_glass(px, py, pw, ph, ph / 2, ACC, 0.85f + 0.3f * ff.v); float fl = (float)(NOW - clockFlashAt) / 0.4f; if (fl >= 0 && fl < 1) { float a = 1 - fl; a *= a; gfx_rrect(px, py, pw, ph, ph / 2, WHITE_A((int)(70 * a))); gfx_ring(px, py, pw, ph, ph / 2, 2, WHITE_A((int)(200 * a))); } } /* (the studio's Clock: lit once, white) */ else { lglass_light(lg_drift_at(113.0f)); lglass_shell(px, py, pw, ph, ph / 2, RGBA(14, 14, 22, 120), 0.85f); } lglass_light(0);
+    if (nd) { px += nudge_x(&topNav.nudge); py += nudge_y(&topNav.nudge); }
+    gfx_rrect(px, py, pw, ph, ph / 2, RGBA(9, 14, 19, 232));
+    if (clockLiquid && NOW - clockFlashAt < 0.4)
+      gfx_ring(px, py, pw, ph, ph / 2, 2, WHITE_A(180));
     if (wf && ff.v > 0.004f) { gfx_opacity_push(ff.v); gfx_rrect_v(px, py, pw, ph, ph / 2, col_alpha(ACC2 | 0xff000000u, 0.42f), col_alpha(ACC | 0xff000000u, 0.30f));
       /* a hint of the face's own colour over it, strongest beside the face and fading toward the time: the face and
          its glass read as one */
@@ -511,7 +513,7 @@ void topnav_tick(float dt) {
 static GLuint lg_tex(float x, float y, float w, float h, float *u0, float *v0, float *u1, float *v1);
 static void lg_tick(void);
 /* the light on the glass: a slow wander of its own (a few percent along the top, never still) */
-static float lg_drift_at(float ph) { float t = (float)NOW + ph; return 0.018f * sinf(t * 0.157f) + 0.012f * sinf(t * 0.263f + 1.3f) + 0.008f * sinf(t * 0.411f + 4.1f); } /* (three slow waves that never line up: a few percent, 15 to 40 s; ph sets each piece of glass apart) */
+
 static float lgSpotLean; /* the next piece's spot leaning along (the capsule's towards the focused tab), then none again */
 static float lgAlive; /* the next piece alive, 0..1 (Edit Home's capsule): its spot of light travels faster and wider and bends the picture harder, the edge's lens deeper; nothing drawn outside the glass, no ring, no glow */
 static void lg_glass(float x, float y, float w, float h, float r, uint32_t tint, float k) {
@@ -964,6 +966,7 @@ static void ok_up(void) {
     if (home_play_key(&it)) return; /* (Play from Home: OK plays) */
     if (screens[SCR] && screens[SCR]->open) screens[SCR]->open(&it); else app_open_item(&it); }
 }
+static int afterPlayerKey;
 static void key_core(int k, int down, int repeat);
 static int crumbClick; /* (the next OK is the pointer's click: the breadcrumb says so) */
 /* ---- the Magic Remote pointer. How it behaves (timings as measured on LG TVs):
@@ -1078,6 +1081,11 @@ static void key_core(int k, int down, int repeat) {
   if (down && !repeat && k != K_CHAR) app_breadcrumb(crumbClick && k == K_OK ? "a click" : key_word(k)); /* (typed characters: counted where they are typed, never kept) */
   if (down) keyHeld = repeat != 0;
   if (k == K_OK) okDown = down;
+  if (player_closing()) {
+    if (down && !repeat && !afterPlayerKey && ((k >= K_LEFT && k <= K_DOWN) || k == K_OK))
+      afterPlayerKey = k;
+    return;
+  }
   if (player_open() && streams_over_player()) { if (down && !(k == K_OK && repeat)) streams_over_key(k); return; } /* a channel's streams over the picture: the sheet has the keys */
   if (player_open()) { if (!(k == K_OK && repeat && down)) player_key(k, down); return; }
   if (!down) { if (k == K_OK) ok_up(); return; }
@@ -1166,7 +1174,20 @@ void app_tick(float dt) {
   { static int wasP, wasQ; int po = player_open(); if (po != wasP) { wasP = po; if (po) sound_play(SND_PLAY); }
     int q = po && !player_page_morphing(); if (q != wasQ) { wasQ = q; sound_quiet(q); } { extern int hub_on(void); sound_keep(hub_on() && !po); } } /* into the player: one faint sound, then the film has the audio alone (let go once a preview has grown: closing the sound device mid-move cost the TV a frame) */
   castlink_tick(dt); search_link_tick(); /* (a phone drives the film too: before the app rests under it) */
-  player_tick(dt); if (player_open() && player_cover() >= 0.999f) return; /* the app rests while the film plays (not while the player fades over it or away from it) */
+  int hadPlayer = player_open();
+  player_tick(dt);
+  if ((hadPlayer || afterPlayerKey) && !player_open()) {
+    int pending = afterPlayerKey;
+    afterPlayerKey = okDown = keyHeld = menuGuard = 0;
+    PTR.down = PTR.eatUp = PTR.eatOk = PTR.okPtr = PTR.hasHv = 0;
+    PTR.clickAt = PTR.okKeyAt = 0;
+    memset(&okHold, 0, sizeof okHold);
+    if (pending) {
+      key_core(pending, 1, 0);
+      key_core(pending, 0, 0);
+    }
+  }
+  if (player_open() && player_cover() >= 0.999f) return;
   if (screens[SCR] && screens[SCR]->tick) screens[SCR]->tick(dt);
   /* every overlay that has shown keeps ticking after it lets go (its closing motion plays out, and its state settles:
      frozen half-closed, the next opening was taken for a reopening mid-close and skipped its entrance) */

@@ -81,6 +81,7 @@ void best_set_langs(const char *audio, const char *subs); /* the user's language
 unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb status, BestDoneCb done, void *ud);
 void best_choose_cancel(unsigned tok);
 void best_skip(const char *url);       /* a stream that failed to play: left out of the next choices (until the app restarts) */
+void best_reset_skips(void); /* failed links belong to a single playback session */
 
 void best_tick(void);                  /* once a frame: hands back worker results, runs the waits */
 #endif
