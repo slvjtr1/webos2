@@ -1,0 +1,16 @@
+{
+  "Smart cache": "التخزين المؤقت الذكي",
+  "Read ahead in memory for direct files and allow adaptive HLS quality": "يحمّل جزءًا من الملف المباشر مسبقًا في الذاكرة ويسمح بتكييف جودة بث HLS حسب الاتصال",
+  "Stream quality": "جودة البث",
+  "Smart": "ذكي",
+  "Smart leaves extra bandwidth for bitrate peaks. Maximum prioritizes resolution": "يترك الوضع الذكي هامشًا لارتفاع معدل البت، ويعطي وضع الجودة القصوى الأولوية للدقة",
+  "Source filter": "تفضيلات المصدر",
+  "Ranks automatic picks by detail, restoration or SDR. TV picture settings stay unchanged": "يرتّب المصادر تلقائيًا حسب التفاصيل أو الترميم أو SDR ويحافظ على إعدادات صورة التلفزيون",
+  "Fine detail": "تفاصيل دقيقة",
+  "Restored film": "نسخة مرمّمة",
+  "Prefer SDR": "تفضيل SDR",
+  "Receive beta updates": "تلقّي التحديثات التجريبية",
+  "Include prereleases in update checks. Choose Install to download through Homebrew Channel": "يشمل البحث الإصدارات التجريبية. اختر تثبيت لتنزيل التحديث عبر Homebrew Channel",
+  "Install beta {v}": "تثبيت النسخة التجريبية {v}",
+  "Beta {v} is available": "النسخة التجريبية {v} متاحة"
+}

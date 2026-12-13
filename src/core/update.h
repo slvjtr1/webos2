@@ -8,6 +8,8 @@
 enum { UPD_IDLE = 0, UPD_CHECKING, UPD_AVAIL, UPD_NONE, UPD_ERROR, UPD_INSTALLING };
 void        update_tick(float dt);          /* every frame (the start check, the install's replies, the notice) */
 void        update_check(int manual);       /* manual: now, with a toast for "latest" / "could not check" */
+void        update_channel_changed(void);
+int         update_is_beta(void);
 void        update_install(void);
 const char *update_current(void);           /* the running version (appinfo.json) */
 const char *update_avail(void);             /* the newer version, or NULL */

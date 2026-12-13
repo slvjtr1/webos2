@@ -91,6 +91,21 @@ int main(void) {
   assert(best_pick(dv, 2, 120, &sdr, 100, &r1) == &s1080p);
   assert(best_pick(dv, 2, 120, &c4k, 100, &r1) == &dv5);
 
-  printf("quality tests passed: resolution, clean source, bandwidth and DV fallback\n");
+  set_env("SB_MAX_QUALITY", "smart");
+  assert(best_pick(list1, 2, 120, &c4k, 100, &r1) == &s1080p);
+  assert(best_pick(list1, 2, 120, &c4k, 150, &r1) == &s4kRemux);
+  assert(best_pick(list1, 2, 120, &c4k, 5, &r1) == &s1080p);
+  assert(best_pick(tier, 2, 120, &c4k, 35, &r1) == &light);
+  Stream restored = mk("Direct", "Movie.1080p.Remastered.BluRay.H264.DDP5.1", "https://cdn/restored", 0);
+  Stream hdr = mk("Direct", "Movie.1080p.HDR10.WEB-DL.HEVC.10bit.DDP5.1", "https://cdn/hdr", 0);
+  Stream plain = mk("Direct", "Movie.1080p.SDR.WEB-DL.H264.DDP5.1", "https://cdn/sdr", 0);
+  const Stream *versions[] = { &plain, &hdr, &restored };
+  set_env("SB_SOURCE_FILTER", "film");
+  assert(best_pick(versions, 3, 120, &c4k, 35, &r1) == &restored);
+  set_env("SB_SOURCE_FILTER", "detail");
+  assert(best_pick(versions, 3, 120, &c4k, 35, &r1) == &hdr);
+  set_env("SB_SOURCE_FILTER", "sdr");
+  assert(best_pick(versions, 3, 120, &c4k, 35, &r1) == &plain);
+  printf("PASS resolution, DV fallback, peak headroom, detail, restoration and SDR\n");
   return 0;
 }

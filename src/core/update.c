@@ -27,9 +27,9 @@
 #define SB_APP_ID "tv.stremioorigin.app"
 #endif
 
-#define UPD_GH "https://api.github.com/repos/slvjtr1/webos2/releases?per_page=8"
+#define UPD_GH "https://api.github.com/repos/slvjtr1/webos2/releases?per_page=30"
 #define UPD_MAN "https://slvjtr1.github.io/webos2/api/apps/" SB_APP_ID "/manifest.json"
-typedef struct { char ver[24], url[512], sha[72]; char notes[5][256]; int nnotes; } Rel;
+typedef struct { char ver[24], url[512], sha[72]; char notes[5][256]; int nnotes, beta; } Rel;
 static struct {
   char cur[24], appinfo[1200]; int read; Rel avail; int has, state; char msg[240]; unsigned serial;
   int pill, pf; double hideAt, openAt; Tween pa, slide, dot; unsigned long job; int started;
@@ -58,6 +58,7 @@ static void read_current(void) {
 }
 const char *update_current(void) { read_current(); return U.cur; }
 const char *update_avail(void) { return U.has ? U.avail.ver : NULL; }
+int update_is_beta(void) { return U.has && U.avail.beta; }
 int update_note_count(void) { return U.has ? U.avail.nnotes : 0; }
 const char *update_note(int i) { return U.has && i >= 0 && i < U.avail.nnotes ? U.avail.notes[i] : ""; }
 int update_state(void) { return U.state; }
@@ -135,13 +136,17 @@ static void on_manifest(int st, const unsigned char *body, size_t len, void *ud)
   done(ok ? &r : NULL, manual);
 }
 static int is_hex64(const char *s) { for (int i = 0; i < 64; i++) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0; return !s[64]; }
-static void on_releases(int st, const unsigned char *body, size_t len, void *ud) {
-  (void)len; int manual = (int)(size_t)ud; Rel best; int has = 0; memset(&best, 0, sizeof best); lastSt = st;
-  cJSON *list = st == 200 ? cJSON_Parse((const char *)body) : NULL, *r, *a;
+static int beta_enabled(void) { return !strcmp(store_get("betaUpdates", "false"), "true"); }
+static Rel pick_release(cJSON *list, int beta) {
+  Rel best = {0};
+  int has = 0;
+  cJSON *r, *a;
   const char *pre = SB_APP_ID "_"; size_t pl = strlen(pre);
-  cJSON *arr = cJSON_IsArray(list) ? list : NULL; reached = arr != NULL;
+  cJSON *arr = cJSON_IsArray(list) ? list : NULL;
   cJSON_ArrayForEach(r, arr) {
-    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "draft")) || cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "prerelease"))) continue;
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "draft")) || !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(r, "prerelease"))) continue;
+    int preview = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "prerelease"));
+    if (preview && !beta) continue;
     cJSON_ArrayForEach(a, cJSON_GetObjectItemCaseSensitive(r, "assets")) {
       cJSON *nm = cJSON_GetObjectItemCaseSensitive(a, "name"), *dg = cJSON_GetObjectItemCaseSensitive(a, "digest"), *du = cJSON_GetObjectItemCaseSensitive(a, "browser_download_url");
       if (!cJSON_IsString(nm) || !cJSON_IsString(dg) || !cJSON_IsString(du)) continue;
@@ -150,11 +155,20 @@ static void on_releases(int st, const unsigned char *body, size_t len, void *ud)
       { const char *q = n + pl; for (int i = 0; i < used; i++) if (!((q[i] >= '0' && q[i] <= '9') || q[i] == '.')) used = -1; if (used < 0) continue; }
       if (strncmp(dg->valuestring, "sha256:", 7) || !is_hex64(dg->valuestring + 7)) continue;
       char ver[24]; snprintf(ver, sizeof ver, "%.*s", used, n + pl);
-      if (has && ver_cmp(ver, best.ver) <= 0) continue;
-      memset(&best, 0, sizeof best); has = 1; snprintf(best.ver, sizeof best.ver, "%s", ver); snprintf(best.url, sizeof best.url, "%s", du->valuestring); snprintf(best.sha, sizeof best.sha, "%s", dg->valuestring + 7);
+      int cmp = ver_cmp(ver, best.ver);
+      if (has && (cmp < 0 || (!cmp && (preview || !best.beta)))) continue;
+      memset(&best, 0, sizeof best); has = 1; best.beta = preview; snprintf(best.ver, sizeof best.ver, "%s", ver); snprintf(best.url, sizeof best.url, "%s", du->valuestring); snprintf(best.sha, sizeof best.sha, "%s", dg->valuestring + 7);
       cJSON *b = cJSON_GetObjectItemCaseSensitive(r, "body"); best.nnotes = notes_from(cJSON_IsString(b) ? b->valuestring : NULL, best.notes);
     }
   }
+  return best;
+}
+static void on_releases(int st, const unsigned char *body, size_t len, void *ud) {
+  (void)len; int manual = (int)(size_t)ud; lastSt = st;
+  cJSON *list = st == 200 && body ? cJSON_Parse((const char *)body) : NULL;
+  reached = cJSON_IsArray(list);
+  Rel best = pick_release(list, beta_enabled());
+  int has = best.ver[0] != 0;
   cJSON_Delete(list);
   if (has) done(&best, manual); else { const char *mf = getenv("SB_UPD_MAN"); net_get_timeout(mf ? mf : UPD_MAN, 15000, on_manifest, ud); } /* (SB_UPD_MAN: development, another manifest) */
 }
@@ -210,6 +224,7 @@ static void on_install(const char *payload, void *ud) {
 }
 void update_install(void) {
   if (app_now() - U.openAt < 0.9) return; /* the OK that opened this page */
+  if (U.state == UPD_CHECKING || (U.has && U.avail.beta && !beta_enabled())) return;
   if (!U.has) { update_check(1); return; }
   if (U.state == UPD_INSTALLING) return;
   U.state = UPD_INSTALLING; snprintf(U.msg, sizeof U.msg, "%s", T("Downloading…")); changed();
@@ -232,6 +247,15 @@ static void pill_show(void) {
 static void pill_hide(void) {
   if (U.pf || !U.pill) return;
   U.pill = 0; U.hideAt = 0; tween_to(&U.pa, 0, 0.3f, EASE_IN_OUT); tween_to(&U.slide, 0, 0.45f, EASE_LINEAR); tween_to(&U.dot, 0, 0.2f, EASE_IN_OUT);
+}
+void update_channel_changed(void) {
+  if (U.state == UPD_INSTALLING) return;
+  U.has = pillPend = 0;
+  if (!U.kind) { U.pf = 0; pill_hide(); }
+  store_remove("updVer");
+  changed();
+  /* In-flight callbacks apply the current preference when parsing the response. */
+  update_check(1);
 }
 void update_open(void) {
   U.goAt = app_now(); U.openAt = app_now(); U.pf = 0; U.pill = 0; U.hideAt = 0; tween_to(&U.pa, 0, 0.3f, EASE_IN_OUT); tween_to(&U.slide, 0, 0.45f, EASE_LINEAR); tween_to(&U.dot, 0, 0.2f, EASE_IN_OUT);

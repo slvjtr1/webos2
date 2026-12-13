@@ -212,6 +212,23 @@ static int lang_score(const char *raw, const char *l) { int ia = lang_index(pref
   if (ia >= 0 && m) { if (m & (1ull << ia)) sc += 60; else if (ie >= 0 && (m & (1ull << ie))) sc += 0; else if (multi) sc -= 20; else sc -= 160; } /* the user's audio named: first; else English (as one with none named, the original); only others named: last */
   if (is >= 0 && is != ia) { const char *sw[] = { "vost", "vostfr", "subbed", "subs", "sub", NULL }; int subWord = 0; for (int k = 0; sw[k]; k++) if (has_word(l, sw[k])) subWord = 1; if (subWord && (m & (1ull << is))) sc += 12; }
   return sc; }
+static int smart_quality(void) {
+#ifdef SB_BEST_PURE
+  const char *m = getenv("SB_MAX_QUALITY");
+  return m && !strcmp(m, "smart");
+#else
+  return !strcmp(store_get("maxQuality", "smart"), "smart");
+#endif
+}
+static const char *source_filter(void) {
+#ifdef SB_BEST_PURE
+  const char *f = getenv("SB_SOURCE_FILTER");
+  return f ? f : "natural";
+#else
+  return store_get("sourceFilter", "natural");
+#endif
+}
+static double direct_margin(void) { return smart_quality() ? 1.35 : 1.15; }
 static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestRate *o, int *resOut) {
   char t[2048], l[2048]; best_stream_info(s, t, sizeof t); lower(t, l, sizeof l); blank(l, "._-[]()");
   int p2p = s->p2p;
@@ -252,7 +269,20 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
     int avc = has_word(l, "x264") || has_word(l, "h264") || strstr(l, "h 264") || has_word(l, "avc");
     if ((has_word(l, "hi10") || has_word(l, "hi10p") || (ten && avc)) && !hevc) return 0; /* 10-bit H.264 (Hi10P, common in anime): no TV's decoder takes it, the player only fails */
     if (hevc && ten && best_fmt_avoided(FMT_HEVC10)) return 0; /* (HEVC 10-bit this TV refused twice) */
-    if (cleanS && hevc && ten) sc += 14; } /* 10-bit HEVC resists banding and block noise */
+    if (cleanS && hevc && ten) sc += 14;
+    const char *filter = source_filter();
+    if (!strcmp(filter, "film")) {
+      if (has_word(l, "restored") || has_word(l, "restoration") || has_word(l, "remastered") || has_word(l, "remaster")) sc += 70;
+      if (isBluray || isRemux) sc += 15;
+    } else if (!strcmp(filter, "detail")) {
+      if (isWebDl || isBluray || isRemux) sc += 20;
+      if (ten && (hevc || has_word(l, "av1"))) sc += 32;
+      if (has_word(l, "upscaled") || has_word(l, "upscale")) sc -= 60;
+    } else if (!strcmp(filter, "sdr")) {
+      if (dv || hd[0] || has_word(l, "hlg")) sc -= 130;
+      else if (has_word(l, "sdr")) sc += 25;
+    }
+  }
   sc += lang_score(t, l); /* the user's languages (settings) */
   double mb = s->size > 0 ? s->size / 1e6 : size_mb(t), need = mb ? mb * 8 / (dur * 60) : by_res(rr, 22, 12, 8, 4, 2);
   if (mb) {
@@ -299,7 +329,7 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
     if (!n && (has_word(l, "multi") || has_word(l, "dual"))) snprintf(lg, sizeof lg, "Multi"); }
   const char *parts[4]; int np = 0; if (*rl) parts[np++] = rl; if (hd[0]) parts[np++] = hd; if (au[0]) parts[np++] = au; if (lg[0]) parts[np++] = lg;
   { size_t k = 0; for (int i = 0; i < np; i++) k += snprintf(f->facts + k, k < sizeof f->facts ? sizeof f->facts - k : 0, "%s%s", i ? "  \xc2\xb7  " : "", parts[i]); }
-  double mb = size_mb(t); if (!mb && s->size > 0) mb = s->size / 1048576.0; int p2p = s->p2p, sd = p2p ? seeds_of(t) : -1;
+  double mb = s->size > 0 ? s->size / 1e6 : size_mb(t); int p2p = s->p2p, sd = p2p ? seeds_of(t) : -1;
   { char sz[24] = "", so[48]; if (mb >= 1024) { char g[16]; to_fixed1(mb / 1024, g, sizeof g); snprintf(sz, sizeof sz, "\xe2\x80\x8e%s GB", g); } else if (mb > 0) snprintf(sz, sizeof sz, "\xe2\x80\x8e%.0f MB", floor(mb + 0.5)); /* (a left-to-right mark first: in a right-to-left line the figure and its unit stay "61.7 GB") */
     if (p2p) { if (sd >= 0) { char n[16]; snprintf(n, sizeof n, "%d", sd); snprintf(so, sizeof so, "%s", T1("{n} seeds", "n", n)); } else snprintf(so, sizeof so, "%s", T("Torrents")); } else snprintf(so, sizeof so, "%s", T("Direct"));
     snprintf(f->meta, sizeof f->meta, "%s%s%s", sz, sz[0] ? "  \xc2\xb7  " : "", so); }
@@ -312,7 +342,7 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
   int maxr = c->maxRes ? c->maxRes : 1080;
   int unc = 0; if (!p2p) { char nt[1100], raw[1100]; snprintf(raw, sizeof raw, "%s %s", s->name, s->title); lower(raw, nt, sizeof nt); unc = strstr(nt, "download]") || strstr(nt, "uncached") || strstr(nt, "needs to download") || strstr(nt, "\xe2\x8f\xb3"); }
   int dm = best_dts_mode(), dts = dm != 2 && strstr(au, "DTS") != NULL, thd = strstr(au, "TrueHD") != NULL, cdts = dm == 1 ? 1 : c->dts, mute = ((dts && !cdts) || (thd && !c->truehd)) && !other_audio(l);
-  double need = mb ? mb * 8 / (durMin * 60) * (p2p ? 1.6 : 1.15) : 0, /* (the pick's own headroom: the warning agrees with it) */ line = mbps > 0 ? mbps : 0, cap = p2p ? (line > 0 ? fmin(line, sd > 0 ? 2 + sd * 0.8 : 4) : (sd > 0 ? 2 + sd * 0.8 : 0)) : line;
+  double need = mb ? mb * 8 / (durMin * 60) * (p2p ? 1.6 : direct_margin()) : 0, /* (the pick's own headroom: the warning agrees with it) */ line = mbps > 0 ? mbps : 0, cap = p2p ? (line > 0 ? fmin(line, sd > 0 ? 2 + sd * 0.8 : 4) : (sd > 0 ? 2 + sd * 0.8 : 0)) : line;
   char rb[16]; snprintf(rb, sizeof rb, "%dp", maxr >= 2160 ? 2160 : maxr);
   if (cam) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("Camera recording")); }
   else if (hi10) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("The video format isn\xe2\x80\x99t supported by this TV")); }
@@ -330,7 +360,8 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
    ahead on (30% kept an 80 GB remux off a 100 Mbit/s TV that measures 90), 60% for a torrent, whose swarm is uneven. The first resolution with such a stream wins (its
    best one); when nothing fits anywhere, the lightest stream at the TV's resolution. */
 const Stream *best_pick(const Stream *const *list, int n, double durMin, const TvCaps *c, double mbps, BestRate *out) {
-  int maxQ = best_max_quality();
+  int maxQ = best_max_quality(), smart = smart_quality();
+  double margin = direct_margin();
   if (!c) { c = best_caps(); if (!c) c = maxQ ? &FALLBACK_4K : &FALLBACK; }
   if (mbps < 0) mbps = best_net_mbps();
   if (durMin <= 0) durMin = 100;
@@ -348,28 +379,34 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
     int direct = 0; for (int i = 0; i < m; i++) if (!rs[i].s->p2p) direct = 1;
     if (direct) { int w = 0; for (int i = 0; i < m; i++) if (!rs[i].s->p2p) { rs[w] = rs[i]; tk[w] = tk[i]; w++; } m = w; } }
   const BestRate *best = NULL;
-  /* tiers in order; inside one, the first best score (the web's stable sort).
-     In maxQuality mode, never silently downgrade direct streams to a lower resolution because of a single-shot speedtest cap. */
+  /* Smart reserves 35% for peaks and compares lower tiers if necessary.
+     Explicit Maximum keeps the highest direct resolution even on a slower link. */
   for (int done = 0, cur = -1; !best && !done; ) {
     int next = -1; for (int i = 0; i < m; i++) if (tk[i] > cur && (next < 0 || tk[i] < next)) next = tk[i];
     if (next < 0) { done = 1; break; } cur = next;
     for (int i = 0; i < m; i++) {
       if (tk[i] != cur) continue;
-      if (maxQ && !rs[i].s->p2p) {
+      if (maxQ && !smart && !rs[i].s->p2p) {
         /* Within the same resolution prefer an encode the measured link can sustain. */
-        int fits = mbps <= 0 || rs[i].need * 1.15 <= rs[i].cap;
-        int currentFits = best && (mbps <= 0 || best->need * 1.15 <= best->cap);
+        int fits = mbps <= 0 || rs[i].need * margin <= rs[i].cap;
+        int currentFits = best && (mbps <= 0 || best->need * margin <= best->cap);
         int lighter = best && !fits && !currentFits && rs[i].need != best->need;
         if (!best || fits > currentFits || (fits == currentFits &&
             (lighter ? rs[i].need < best->need : rs[i].sc > best->sc)))
           best = &rs[i];
-      } else if (rs[i].need * (rs[i].s->p2p ? 1.6 : 1.15) <= rs[i].cap && (!best || rs[i].mute < best->mute || (rs[i].mute == best->mute && rs[i].sc > best->sc))) {
+      } else if (rs[i].need * (rs[i].s->p2p ? 1.6 : margin) <= rs[i].cap && (!best || rs[i].mute < best->mute || (rs[i].mute == best->mute && rs[i].sc > best->sc))) {
         best = &rs[i];
       }
     }
-    if (!best && maxQ) {
+    if (!best && maxQ && !smart) {
       for (int i = 0; i < m; i++) if (tk[i] == cur && (!best || rs[i].sc > best->sc)) best = &rs[i];
     }
+  }
+  /* When every copy exceeds the link, minimize rebuffering across resolutions. */
+  if (!best && smart) {
+    for (int i = 0; i < m; i++)
+      if (!best || rs[i].need < best->need || (rs[i].need == best->need && rs[i].sc > best->sc))
+        best = &rs[i];
   }
   if (!best && m) { int top = tk[0]; for (int i = 1; i < m; i++) if (tk[i] < top) top = tk[i];
     for (int i = 0; i < m; i++) if (tk[i] == top && (!best || rs[i].mute < best->mute || (rs[i].mute == best->mute && (rs[i].need < best->need || (rs[i].need == best->need && rs[i].sc > best->sc))))) best = &rs[i]; }
@@ -379,13 +416,13 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
 
 #ifdef SB_BEST_PURE
 int best_dts_mode(void) { return 0; } /* the scoring test: Auto, as the web app scores */
-int best_max_quality(void) { const char *e = getenv("SB_MAX_QUALITY"); return e && !strcmp(e, "1"); }
+int best_max_quality(void) { const char *e = getenv("SB_MAX_QUALITY"); return e && (!strcmp(e, "1") || !strcmp(e, "smart")); }
 int best_clean_source(void) { const char *e = getenv("SB_CLEAN_SOURCE"); return e && !strcmp(e, "1"); }
 #endif
 #ifndef SB_BEST_PURE
 int best_on(void) { return !strcmp(store_get("autoBest", "false"), "true"); }
-int best_max_quality(void) { return strcmp(store_get("maxQuality", "max"), "balanced") != 0; }
-int best_clean_source(void) { return strcmp(store_get("noiseClean", "source"), "off") != 0; }
+int best_max_quality(void) { return strcmp(store_get("maxQuality", "smart"), "balanced") != 0; }
+int best_clean_source(void) { return 1; }
 int best_dur(const cJSON *meta, const char *type) {
   const cJSON *rt = meta ? cJSON_GetObjectItemCaseSensitive(meta, "runtime") : NULL; char b[64] = "";
   if (cJSON_IsString(rt) && rt->valuestring) snprintf(b, sizeof b, "%s", rt->valuestring); else if (cJSON_IsNumber(rt)) snprintf(b, sizeof b, "%g", rt->valuedouble);
@@ -409,7 +446,7 @@ const TvCaps *best_caps(void) {
       caps.dts = best_learned("dts") == 1 || (best_learned("dts") < 0 && js_bool(n, "dtsCfg", 0));
       /* what playback taught: a format this TV refused twice counts as one it can't play (never lock 4K down in maxQuality mode) */
       if (best_fmt_avoided(FMT_AV1)) caps.av1 = 0; if (best_fmt_avoided(FMT_DV)) caps.dv = 0; if (best_fmt_avoided(FMT_HDR)) caps.hdr = 0;
-      if (!best_max_quality() && best_fmt_avoided(FMT_4K) && caps.maxRes > 1080) caps.maxRes = 1080; } } /* the old "dts" (a guess from the webOS release) no longer counts */ /* the old "dts" (a guess from the webOS release) no longer counts */
+      if ((!best_max_quality() || smart_quality()) && best_fmt_avoided(FMT_4K) && caps.maxRes > 1080) caps.maxRes = 1080; } } /* the old "dts" (a guess from the webOS release) no longer counts */ /* the old "dts" (a guess from the webOS release) no longer counts */
   if (capsKnown > 0 && caps.dts && best_tv_lacks_dts()) caps.dts = 0; /* (#43: the year known after the caps were read) */
   return capsKnown > 0 ? &caps : NULL;
 }
@@ -648,7 +685,7 @@ static void decide(int force) {
     char label[2048];
     best_stream_info(b, label, sizeof label);
     if (res_n(best_res_of(label)) != capsNow->maxRes) return;
-    if (best_net_mbps() > 0 && r.need * 1.15 > r.cap) return;
+    if (best_net_mbps() > 0 && r.need * direct_margin() > r.cap) return;
   }
   if (!b) { if (!F.done && !force && el < 30) return; F.fin = 1; BestDoneCb cb = F.cb; void *ud = F.ud; fprintf(stderr, "[best] nothing suits this TV (%d streams)\n", F.n); flow_end(); if (cb) cb(NULL, NULL, ud); return; }
   fprintf(stderr, "[best] selected in %.2f s (%d sources, %d pending)\n", el, F.n, F.wait);

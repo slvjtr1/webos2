@@ -1,4 +1,6 @@
 #include "core/hproxy.h"
+#include "core/read_ahead.h"
+#include <errno.h>
 #include "core/net.h"
 #include "core/sbdts.h"
 #include "platform/plat.h"
@@ -24,17 +26,18 @@
 
 /* the streams behind local addresses: a few at a time is plenty (the one playing, the next episode's) */
 #define NENT 8
-typedef struct { unsigned id; char url[4096], req[512], resp[256]; const HpTapOps *tap; void *tapUd; char fin[4096]; int own, maxQual; } Ent; /* tap: the TV's own bytes looked at as they pass (hproxy_tap_url); fin: where its address led last (redirects), asked straight next time; maxQual: lock HLS master playlists to max resolution & bitrate */
+typedef struct { unsigned id; char url[4096], req[512], resp[256]; const HpTapOps *tap; void *tapUd; char fin[4096]; int own, maxQual; ReadAhead *ahead; } Ent; /* tap: the TV's own bytes looked at as they pass (hproxy_tap_url); fin: where its address led last (redirects), asked straight next time; maxQual: lock HLS master playlists to max resolution & bitrate */
 static Ent ents[NENT]; static int entAt; static unsigned nextId = 1;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int paceN; static double paceLen, paceWall, paceRead; /* (under mu) */
 void hls_conv_pace(int *made, double *len, double *wall, double *reading) { pthread_mutex_lock(&mu); *made = paceN; *len = paceLen; *wall = paceWall; *reading = paceRead; pthread_mutex_unlock(&mu); }
 static int lsock = -1, port;
 
-static int send_all(int fd, const void *p, size_t n) { const char *c = p; while (n) { ssize_t k = send(fd, c, n, MSG_NOSIGNAL); if (k <= 0) return 0; c += k; n -= (size_t)k; } return 1; }
+static int send_all(int fd, const void *p, size_t n) { const char *c = p; while (n) { ssize_t k = send(fd, c, n, MSG_NOSIGNAL); if (k < 0 && errno == EINTR) continue; if (k <= 0) return 0; c += k; n -= (size_t)k; } return 1; }
 /* one answer's head, kept until its end so it is sent once, for the last hop (redirects are followed here) */
 typedef struct { int fd, head, sent, status, failed; char hdr[2048]; size_t hl; const Ent *e;
   int pl, sniff; char base[4096]; unsigned char *buf; size_t bl, bc; char pend[3072]; int pendN;
+  ReadAhead ahead; size_t passed; int eligible;
   int viaFin, retry; long long at; void *tapSt; unsigned tapId; } Conn; /* at: the file offset of the next byte to the TV; tapSt: its tap's state (NULL none) */
 /* pl: an HLS playlist, kept whole to be rewritten; base: its address after redirects; sniff: its first bytes awaited
    (a playlist by its content though not by its address or type), its head (pend) held until they tell */
@@ -61,6 +64,53 @@ static int buf_add(Conn *c, const unsigned char *p, size_t n) {
 static void tap_feed(Conn *c, const unsigned char *p, size_t n) { if (!n) return;
   if (c->tapId) { pthread_mutex_lock(&mu); for (int i = 0; i < NENT; i++) if (ents[i].id == c->tapId && ents[i].tap) c->tapSt = ents[i].tap->open(ents[i].tapUd, c->at); pthread_mutex_unlock(&mu); c->tapId = 0; } /* (at its first byte, where the answer says it starts; a tap let go meanwhile is not opened) */
   if (c->tapSt) c->e->tap->feed(c->tapSt, p, (long)n); }
+/* The TV reads in bursts. Keep downloading while its socket is full, sharing
+   a single memory budget across overlapping requests during a seek. */
+static int cacheEnabled = 1, cacheMB;
+void hproxy_smart_cache(int enabled) {
+  pthread_mutex_lock(&mu); cacheEnabled = enabled; pthread_mutex_unlock(&mu);
+}
+int hproxy_cache_bytes(const char *url) {
+  unsigned id; const char *p = url ? strstr(url, "/s/") : NULL;
+  if (!p || sscanf(p, "/s/%u", &id) != 1) return -1;
+  int bytes = -1;
+  pthread_mutex_lock(&mu);
+  for (int i = 0; i < NENT; i++) if (ents[i].id == id && ents[i].ahead) {
+    ReadAhead *q = ents[i].ahead;
+    pthread_mutex_lock(&q->lock); bytes = (int)q->used; pthread_mutex_unlock(&q->lock);
+  }
+  pthread_mutex_unlock(&mu);
+  return bytes;
+}
+static int send_video(void *ud, const unsigned char *p, size_t n) {
+  Conn *c = ud;
+  if (!send_all(c->fd, p, n)) return 0;
+  tap_feed(c, p, n);
+  return 1;
+}
+static void cache_start(Conn *c) {
+  c->eligible = 0;
+  int mb = ahead_budget(plat_mem_free_mb());
+  pthread_mutex_lock(&mu);
+  if (mb > 48 - cacheMB) mb = 48 - cacheMB;
+  if (!cacheEnabled || mb < 4) mb = 0;
+  cacheMB += mb;
+  pthread_mutex_unlock(&mu);
+  if (!mb) return;
+  int ok = ahead_open(&c->ahead, (size_t)mb << 20, send_video, c);
+  pthread_mutex_lock(&mu);
+  if (!ok) cacheMB -= mb;
+  else for (int i = 0; i < NENT; i++) if (ents[i].id == c->e->id) ents[i].ahead = &c->ahead;
+  pthread_mutex_unlock(&mu);
+}
+static void cache_finish(Conn *c) {
+  if (!c->ahead.bytes) return;
+  pthread_mutex_lock(&mu);
+  for (int i = 0; i < NENT; i++) if (ents[i].ahead == &c->ahead) ents[i].ahead = NULL;
+  pthread_mutex_unlock(&mu);
+  if (!ahead_finish(&c->ahead)) c->failed = 1;
+  pthread_mutex_lock(&mu); cacheMB -= (int)(c->ahead.cap >> 20); pthread_mutex_unlock(&mu);
+}
 /* the held head and what came so far, sent as they are: not a playlist after all */
 static int sniff_pass(Conn *c) { c->sniff = 0; int ok = send_all(c->fd, c->pend, (size_t)c->pendN) && (!c->bl || send_all(c->fd, c->buf, c->bl)); if (ok) tap_feed(c, c->buf, c->bl); c->bl = 0; if (!ok) c->failed = 1; return ok; }
 static const char *const PASS[] = { "content-type:", "content-length:", "content-range:", "accept-ranges:", "last-modified:", "etag:", NULL };
@@ -86,12 +136,32 @@ static void on_hdr(const char *line, void *ud) {
     c->sent = 1; if (!send_all(c->fd, head, (size_t)k)) c->failed = 1; return; }
   for (int i = 0; PASS[i]; i++) if (!strncasecmp(line, PASS[i], strlen(PASS[i])) && !overridden(c->e, line)) { size_t l = strlen(line); if (c->hl + l < sizeof c->hdr) { memcpy(c->hdr + c->hl, line, l); c->hl += l; } }
 }
-static int on_body(const unsigned char *p, size_t n, void *ud) { Conn *c = ud; if (c->failed) return 0; if (!p) return 1; if (!c->sent) return 1;
+static int on_body(const unsigned char *p, size_t n, void *ud) {
+  Conn *c = ud;
+  if (c->failed) return 0;
+  if (!p) {
+    /* libcurl asks even when the CDN stalls. Stop an abandoned seek promptly. */
+    if (!c->ahead.bytes) return 1;
+    pthread_mutex_lock(&c->ahead.lock);
+    int ok = !c->ahead.failed;
+    pthread_mutex_unlock(&c->ahead.lock);
+    return ok;
+  }
+  if (!c->sent) return 1;
   if (c->sniff) { if (!buf_add(c, p, n)) { c->failed = 1; return 0; } int m = m3u_start(c->buf, c->bl); if (m < 0) return 1;
     if (m) { c->sniff = 0; c->pl = 1; return 1; } return sniff_pass(c); } /* a playlist by its first line: kept whole as one */
   if (c->pl) { if (c->bl + n > 8u << 20) { c->failed = 1; return 0; } /* (a playlist is a few KB; 8 MB is not one) */
     if (!buf_add(c, p, n)) { c->failed = 1; return 0; } return 1; }
-  if (!send_all(c->fd, p, n)) { c->failed = 1; return 0; } tap_feed(c, p, n); return 1; }
+  if (c->eligible && c->status >= 200 && c->status < 300) {
+    c->passed += n;
+    if (c->passed >= (1u << 20)) cache_start(c);
+  }
+  if (!(c->ahead.bytes ? ahead_push(&c->ahead, p, n) : send_video(c, p, n))) {
+    c->failed = 1;
+    return 0;
+  }
+  return 1;
+}
 /* an HLS playlist through here: every address in it (variants, segments, keys, init sections, audio and subtitle
    renditions) made one of ours, so each is fetched with the stream's headers too. Before, the playlist came through
    with them and everything it named went straight to its server without: a stream whose server checks them played
@@ -418,7 +488,10 @@ static void *serve(void *a) {
         memset(&c, 0, sizeof c); c.fd = fd; c.e = &e; c.head = !strcmp(method, "HEAD"); c.viaFin = useFin && !pass; c.at = rgAt;
         const char *go = c.viaFin ? e.fin : target; snprintf(c.base, sizeof c.base, "%s", go); c.pl = looks_playlist(target);
         if (e.tap && !c.head && !c.pl) c.tapId = id;
+        c.eligible = !c.head && !c.pl && !(us && !strncmp(us, "/u/", 3)) &&
+                     (e.own || e.req[0] || e.resp[0]);
         st = net_pipe_sync(go, hdrs, c.head, on_hdr, on_body, &c, 60);
+        cache_finish(&c);
         if (c.tapSt) { e.tap->close(c.tapSt); c.tapSt = NULL; }
         if (!c.retry) break;
         free(c.buf); fprintf(stderr, "[hproxy] the address it led to answered %d: from the start again\n", c.status); pthread_mutex_lock(&mu); for (int i = 0; i < NENT; i++) if (ents[i].id == id) ents[i].fin[0] = 0; pthread_mutex_unlock(&mu); }
@@ -472,7 +545,7 @@ int hproxy_hls_url(const char *url, const char *req, const char *resp, int maxQu
   if (!start()) { snprintf(out, cap, "%s", url); return 0; }
   pthread_mutex_lock(&mu);
   Ent *e = NULL; for (int i = 0; i < NENT; i++) if (ents[i].id && !ents[i].own && ents[i].maxQual == maxQual && !strcmp(ents[i].url, url) && !strcmp(ents[i].req, req ? req : "") && !strcmp(ents[i].resp, resp ? resp : "")) e = &ents[i];
-  if (!e) { e = &ents[entAt]; entAt = (entAt + 1) % NENT; ent_untap(e); e->fin[0] = 0; e->own = 0; e->maxQual = maxQual; e->id = nextId++; snprintf(e->url, sizeof e->url, "%s", url); snprintf(e->req, sizeof e->req, "%s", req ? req : ""); snprintf(e->resp, sizeof e->resp, "%s", resp ? resp : ""); }
+  if (!e) { e = &ents[entAt]; entAt = (entAt + 1) % NENT; ent_untap(e); e->fin[0] = 0; e->ahead = NULL; e->own = 0; e->maxQual = maxQual; e->id = nextId++; snprintf(e->url, sizeof e->url, "%s", url); snprintf(e->req, sizeof e->req, "%s", req ? req : ""); snprintf(e->resp, sizeof e->resp, "%s", resp ? resp : ""); }
   /* the file's name stays at the end: players and the subtitle reader guess the container from it */
   const char *q = strchr(url, '?'), *sl = url; for (const char *p = url; *p && (!q || p < q); p++) if (*p == '/') sl = p + 1;
   size_t nl = q ? (size_t)(q - sl) : strlen(sl); if (nl > 120) nl = 0;

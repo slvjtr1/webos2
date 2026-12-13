@@ -186,7 +186,7 @@ static int pick(Ctx *c, int *focus) {
 static int may_fill(Ctx *c, double now) { /* the film first, always: no fill while it buffers or starts, just after a seek, or unless its buffer is well filled and holding; the buffer falling stops it a while; paused, at once */
   if (spHold) return 0; /* (a conversion opening: sp_hold) */
   if (sp_metered && sp_metered()) return 0; if (now < c->backUntil) return 0;
-  if (c->paused) return 1;
+  if (c->paused && !c->buffering) return 1;
   if (c->buffering || now - c->seekAt < 3) { c->steadySince = 0; return 0; }
   if (c->tight && !c->tor) return 0; /* (a tight link: nothing beside the film while it plays) */
 #ifdef SB_PHONE
@@ -202,7 +202,7 @@ static int may_fill(Ctx *c, double now) { /* the film first, always: no fill whi
 #ifdef SB_PHONE
   double need = c->tight || c->heavy ? 27 : 18; /* (seconds buffered: the player keeps at most 30) */
 #else
-  double need = c->tight || c->heavy ? 14 : 8; /* (a TV: 8 s buffered and holding; the draining check above steps the readers back at once) */
+  double need = c->tight || c->heavy ? 18 : 8; /* Keep more reserve for large keyframes. */
 #endif
   if (c->ahead >= need) { if (!c->steadySince) c->steadySince = now; } else { c->steadySince = 0; return 0; }
   return now - c->steadySince >= (c->got < 24 ? 1 : 3); }
@@ -224,7 +224,7 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
     int room = c->nq < 24 && c->qBytes < (sp_low_ram() ? 8L << 20 : 16L << 20); /* (by count and by bytes: 24 keyframes of a 4K remux are 25-70 MB) */
     double now = mono(); int focus = 0, k = room ? pick(c, &focus) : -1; if (room) c->exhausted = k < 0 && c->tier == 0 && !c->partial;
     if (!focus && c->capBytes > 0 && c->bytes >= c->capBytes) { static int said; if (!said) { said = 1; fprintf(stderr, "[seekprev] %ld MB read: no more background fill for this film (the finger still gets its pictures)\n", c->bytes >> 20); } k = -1; }
-    int rcap = c->paused ? 4 : c->tor ? 3 : c->roomy ? 3 : 1; /* (playing: few readers beside the film; paused: more) */
+    int rcap = c->paused ? 4 : c->tor ? 3 : c->roomy && !c->heavy ? 3 : 1; /* (playing: few readers beside the film; paused: more) */
     int ok = k >= 0 && me < c->lanes && me < rcap && now >= c->backUntil && (focus || may_fill(c, now)) && !(c->focusOn && !focus && me > 0) && !((c->buffering || (c->got < 48 && c->paused)) && me > 0); /* (the film still loading: one reader only) */ /* (the finger down: only one reader goes on filling) */
     if (!ok) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 200000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&c->cv, &c->mu, &ts); continue; }
     long cap = sp_metered && sp_metered() ? METER_CAP : WIFI_CAP;
@@ -526,7 +526,7 @@ static void ctx_state(Ctx *c, double pos, double dur, double ahead, int bufferin
 void sp_player_tick(MkvSession *m, const char *key, int partial, int live, double pos, double dur, double ahead, int buffering, int paused) {
   __atomic_store_n(&prepAllowed, m && !live && !buffering && ahead >= 18, __ATOMIC_RELAXED);
   if (!(dur > 60) && m) { int nk = mkv_key_count(m); double lt = 0; if (nk >= 4 && mkv_key_time(m, nk - 1, &lt) && lt > 60) dur = lt + 5; } /* (the player not playing yet: the film's length from its last keyframe, so the pictures start as soon as the index is in) */
-  if (m && !live && !partial && prev_enabled() && lib_ready() && mkv_key_count(m) < 4) warm_start(m,
+  if ((paused || (!buffering && ahead >= 14)) && m && !live && !partial && prev_enabled() && lib_ready() && mkv_key_count(m) < 4) warm_start(m,
 #ifdef SB_PHONE
     9
 #else
