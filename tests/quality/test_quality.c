@@ -84,6 +84,16 @@ int main(void) {
   assert(best_pick(tier, 2, 120, &c4k, 10, &r1) == &light);
   assert(best_pick(tier, 2, 120, &c4k, 0, &r1) == &s4kRemux);
 
+  set_env("SB_MAX_QUALITY", "save");
+  Stream small = light, unknown = light;
+  small.size = 1500000000LL; unknown.size = 0;
+  const Stream *copies[] = { &small, &unknown, &s4kRemux, &light, &s1080p };
+  assert(best_pick(copies, 5, 120, &c4k, 150, &r1) == &light);
+  assert(best_pick(copies, 5, 120, &c4k, 0, &r1) == &light);
+  assert(best_pick(tier, 2, 120, &c4k, 150, &r1) == &light);
+  assert(best_pick(list1, 2, 120, &c4k, 35, &r1) == &s1080p);
+  set_env("SB_MAX_QUALITY", "1");
+
   /* DV Profile 5 has no compatible base layer on a non-DV TV. */
   TvCaps sdr = { 2160, 0, 0, 0, 0, 0 };
   Stream dv5 = mk("Direct", "Movie.2160p.DV.P5.HEVC", "https://cdn/dv.mkv", 0);
@@ -106,6 +116,36 @@ int main(void) {
   assert(best_pick(versions, 3, 120, &c4k, 35, &r1) == &hdr);
   set_env("SB_SOURCE_FILTER", "sdr");
   assert(best_pick(versions, 3, 120, &c4k, 35, &r1) == &plain);
+  BestFacts facts;
+  /* 9 GB in two hours averages 10 Mbps. Direct streams need 35% spare. */
+  Stream direct = mk("Direct", "Movie.1080p.HEVC", "https://cdn/test", 0);
+  direct.size = 9000000000LL;
+  best_facts(&direct, &c4k, 13.5, 120, &facts);
+  assert(facts.rating == STREAM_GOOD);
+  best_facts(&direct, &c4k, 13.4, 120, &facts);
+  assert(facts.rating == STREAM_MAY_STUTTER);
+  best_facts(&direct, &c4k, 9, 120, &facts);
+  assert(facts.rating == STREAM_STUTTER);
+  best_facts(&direct, &c4k, 0, 120, &facts);
+  assert(facts.rating == STREAM_MAY_STUTTER);
+  best_facts(&direct, NULL, 20, 120, &facts);
+  assert(facts.rating == STREAM_MAY_STUTTER);
+  best_facts(&dv5, &sdr, 100, 120, &facts);
+  assert(facts.rating == STREAM_STUTTER && facts.out);
+  best_facts(&plain, &c4k, 100, 120, &facts);
+  assert(facts.rating == STREAM_MAY_STUTTER);
+  best_facts(&s1080p, &c4k, 100, 120, &facts);
+  assert(facts.rating == STREAM_GOOD);
+  Stream torrent = mk("Torrent", "Movie.1080p 8 GB 0 seeds", "", 1);
+  best_facts(&torrent, &c4k, 100, 120, &facts);
+  assert(facts.rating == STREAM_STUTTER);
+  torrent = mk("Torrent", "Movie.1080p 8 GB 100 seeds", "", 1);
+  best_facts(&torrent, &c4k, 100, 120, &facts);
+  assert(facts.rating == STREAM_GOOD);
+  Stream link = mk("External", "Watch online", "", 0);
+  best_facts(&link, &c4k, 100, 120, &facts);
+  assert(facts.rating == STREAM_UNRATED);
+  puts("PASS source labels, bandwidth boundaries, missing data, torrent and codec cases");
   printf("PASS resolution, DV fallback, peak headroom, detail, restoration and SDR\n");
   return 0;
 }

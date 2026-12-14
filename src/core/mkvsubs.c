@@ -1,5 +1,6 @@
 #include "platform/plat.h"
 #include "core/mkvsubs.h"
+#include "core/voicesync.h"
 volatile int mkvWantPics; /* (set by the player before a film opens: picture subtitles may be drawn here whatever plays, so a file with picture tracks alone is read too) */
 volatile int mkvWantCues; /* (set by the player before a film opens: its seek previews want the keyframe index even with no text track) */
 #include "core/net.h"
@@ -974,11 +975,12 @@ static int tap_known(unsigned id, int inCl) { /* what may stand there: a Cluster
   if (inCl) return id == ID_TIMESTAMP || id == ID_SIMPLEBLOCK || id == ID_BLOCKGROUP || id == 0xA7 || id == 0xAB || id == 0x5854 || id == 0xAF;
   return id == ID_EBML || id == ID_SEEKHEAD || id == ID_INFO || id == ID_TRACKS || id == ID_CUES || id == ID_CHAPTERS || id == 0x1254C367 || id == ID_ATTACHMENTS; }
 static void tap_cluster_end(Tap *tp) { MkvSession *s = tp->s; if (tp->clOk && tp->clRaw >= 0) { lock(s); scanned_add(s, tp->clStart, tp->clT); unlock(s); } tp->inCl = 0; tp->clRaw = -1; }
-static int tap_wants(MkvSession *s, int num) { lock(s); TState *t = s->listed && s->state != MKV_FALLBACK ? ts_of(s, num) : NULL; unlock(s); return t != NULL; }
+static int tap_wants(MkvSession *s, int num) { lock(s); TState *t = s->listed && s->state != MKV_FALLBACK ? ts_of(s, num) : NULL; unlock(s); return t != NULL || voice_wants(s, num); }
 static void tap_block(Tap *tp, cu8 *b, long n, unsigned id, int il, int sl) {
   MkvSession *s = tp->s; int num = block_track(b, n, 0, id, il, sl); Block blk;
   if (num <= 0 || tp->clRaw < 0 || !read_block(b, n, 0, num, &blk) || blk.len < 0 || !blk.payload) return;
   double scale = s->info.tscale / 1e9, st = (tp->clRaw + blk.ts) * scale;
+  if (voice_wants(s, num)) { voice_feed(s, num, st, blk.payload, blk.plen); return; }
   lock(s); TState *t = s->listed ? ts_of(s, num) : NULL;
   if (t && s->state != MKV_HARVESTING) { if (s->state == MKV_STARTING && s->earlyBytes + blk.plen <= 8 << 20) { void *ne = realloc(s->early, (size_t)(s->nearly + 1) * sizeof *s->early); unsigned char *c = malloc((size_t)blk.plen + 1);
       if (ne && c) { s->early = ne; memcpy(c, blk.payload, (size_t)blk.plen); s->early[s->nearly].num = num; s->early[s->nearly].st = st; s->early[s->nearly].dur = blk.dur; s->early[s->nearly].p = c; s->early[s->nearly].n = blk.plen; s->nearly++; s->earlyBytes += blk.plen; } else { if (ne) s->early = ne; free(c); } } } /* (kept until the index says how each track is read; 8 MB at most) */
@@ -1035,7 +1037,7 @@ void mkv_tap_feed(void *st, const unsigned char *p, long n) {
     if (sz < 0 || !tap_known(id, tp->inCl) || (tp->inCl && tp->clEnd >= 0 && at + total > tp->clEnd)) { tap_relost(tp); continue; } /* (lost: the next Cluster looked for) */
     int keep = 0;
     if (tp->inCl && id == ID_TIMESTAMP) keep = sz <= 8;
-    else if (tp->inCl && (id == ID_BLOCKGROUP || id == ID_SIMPLEBLOCK) && tp->clOk && tp->clRaw >= 0) {
+    else if (tp->inCl && (id == ID_BLOCKGROUP || id == ID_SIMPLEBLOCK) && (tp->clOk || voice_wants(s, 0)) && tp->clRaw >= 0) {
       int num = block_track(tp->hb, tp->hn, 0, id, il, sl); if (num < 0 && tp->hn < (int)sizeof tp->hb && total > tp->hn) { if (!n) return; continue; } /* (its track number not here yet) */
       keep = num > 0 && total <= TAP_EL_MAX && tap_wants(s, num); }
     if (total <= tp->hn) { long back = tp->hn - (long)total; p -= back; n += back; tp->pos -= back; /* the whole element is here (the bytes after it go back) */
@@ -1082,6 +1084,18 @@ void mkv_set_pos(MkvSession *s, double t, double buffered) {
   unlock(s);
 }
 /* the audio tracks in the file's order, from the head already read for the subtitles (no read of their own) */
+void mkv_voice_start(MkvSession *s, int ord, double now) {
+  if (!s || ord < 0) return;
+  lock(s);
+  if (s->listed) for (int k = 0; k < s->info.ntr; k++) {
+    Track *t = &s->info.tr[k];
+    if (t->type == 2 && ord-- == 0) {
+      if (!t->hasComp) voice_start(s, t->num, t->codec, t->priv, (int)t->privLen, now);
+      break;
+    }
+  }
+  unlock(s);
+}
 int mkv_audio_tracks(MkvSession *s, MkvAudio *out, int max) {
   if (!s) return 0; lock(s); int n = 0;
   if (s->listed) for (int k = 0; k < s->info.ntr && n < max; k++) { Track *t = &s->info.tr[k]; if (t->type != 2) continue;

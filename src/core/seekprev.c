@@ -8,6 +8,11 @@
 #include "core/store.h"
 #include "core/video.h"
 #include "platform/plat.h"
+#include "platform/mem.h"
+#ifdef SB_WEBOS
+#include "screens/saver.h"
+static int spResting;
+#endif
 #include "ui/gfx.h"
 #include <SDL2/SDL.h>
 #include <dlfcn.h>
@@ -184,6 +189,9 @@ static int pick(Ctx *c, int *focus) {
 /* may the background fill read now: never while it buffers or just after a seek; playing, only while the buffer is
    well ahead (60 % of the most seen) and not falling, at the pace the decodes cost (about a fifth of a small core) */
 static int may_fill(Ctx *c, double now) { /* the film first, always: no fill while it buffers or starts, just after a seek, or unless its buffer is well filled and holding; the buffer falling stops it a while; paused, at once */
+#ifdef SB_WEBOS
+  if (__atomic_load_n(&spResting, __ATOMIC_RELAXED)) return 0;
+#endif
   if (spHold) return 0; /* (a conversion opening: sp_hold) */
   if (sp_metered && sp_metered()) return 0; if (now < c->backUntil) return 0;
   if (c->paused && !c->buffering) return 1;
@@ -205,7 +213,8 @@ static int may_fill(Ctx *c, double now) { /* the film first, always: no fill whi
   double need = c->tight || c->heavy ? 18 : 8; /* Keep more reserve for large keyframes. */
 #endif
   if (c->ahead >= need) { if (!c->steadySince) c->steadySince = now; } else { c->steadySince = 0; return 0; }
-  return now - c->steadySince >= (c->got < 24 ? 1 : 3); }
+  double delay = c->roomy && !c->heavy && c->ahead >= 20 ? 0.35 : c->got < 24 ? 1 : 3;
+  return now - c->steadySince >= delay; }
 
 static void size_seen(Ctx *c, long fl) { c->fsz[c->nfsz++ % 64] = fl; if (fl > c->winMax) c->winMax = fl; }
 static long win_fit(Ctx *c) { int n = c->nfsz < 64 ? c->nfsz : 64; if (n < 4) return c->winMax > 0 ? (long)(c->winMax * 1.25) + 65536 : 0; long a[64]; memcpy(a, c->fsz, n * sizeof *a);
@@ -462,7 +471,8 @@ static Ctx *ctx_make(MkvSession *m, const char *key, int partial, int prep, doub
 #ifdef SB_PHONE
   c->W = prep == 2 ? 480 : mb >= 6000 ? 320 : 256; /* (a download's: a TV's size, for when it is cast to one) */
 #else
-  c->W = mb >= 1500 ? 480 : 384; /* (a TV: a picture of about a third of the screen: 256 px came out blurred, magnified 2.7x) */
+  int freeMB = plat_mem_free_mb();
+  c->W = mb >= 1500 && freeMB >= 300 ? 640 : mb >= 1500 ? 480 : 384;
 #endif
   c->H = (c->W * 9 / 16) & ~1;
   { const char *dv = getenv("SB_PREV_MEM"); long m = dv ? atol(dv) : mb <= 0 ? 32 : mb < 800 ? 16 : mb < 1100 ? 24 : mb < 1600 ? 32 : mb < 3100 ? 48 : 96; c->jpgMax = m << 20; } /* (the film's pictures in memory: 16 MB on a TV under 800 MB of RAM (about 900 of them), more with more; SB_PREV_MEM: development) */
@@ -524,6 +534,9 @@ static void ctx_state(Ctx *c, double pos, double dur, double ahead, int bufferin
   if (ahead > c->maxAhead) c->maxAhead = ahead; if (buffering) c->seekAt = now > c->seekAt ? fmax(c->seekAt, now - 2) : c->seekAt;
   pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->mu); }
 void sp_player_tick(MkvSession *m, const char *key, int partial, int live, double pos, double dur, double ahead, int buffering, int paused) {
+#ifdef SB_WEBOS
+  __atomic_store_n(&spResting, saver_covers(), __ATOMIC_RELAXED);
+#endif
   __atomic_store_n(&prepAllowed, m && !live && !buffering && ahead >= 18, __ATOMIC_RELAXED);
   if (!(dur > 60) && m) { int nk = mkv_key_count(m); double lt = 0; if (nk >= 4 && mkv_key_time(m, nk - 1, &lt) && lt > 60) dur = lt + 5; } /* (the player not playing yet: the film's length from its last keyframe, so the pictures start as soon as the index is in) */
   if ((paused || (!buffering && ahead >= 14)) && m && !live && !partial && prev_enabled() && lib_ready() && mkv_key_count(m) < 4) warm_start(m,

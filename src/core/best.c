@@ -212,6 +212,14 @@ static int lang_score(const char *raw, const char *l) { int ia = lang_index(pref
   if (ia >= 0 && m) { if (m & (1ull << ia)) sc += 60; else if (ie >= 0 && (m & (1ull << ie))) sc += 0; else if (multi) sc -= 20; else sc -= 160; } /* the user's audio named: first; else English (as one with none named, the original); only others named: last */
   if (is >= 0 && is != ia) { const char *sw[] = { "vost", "vostfr", "subbed", "subs", "sub", NULL }; int subWord = 0; for (int k = 0; sw[k]; k++) if (has_word(l, sw[k])) subWord = 1; if (subWord && (m & (1ull << is))) sc += 12; }
   return sc; }
+static int save_data(void) {
+#ifdef SB_BEST_PURE
+  const char *m = getenv("SB_MAX_QUALITY");
+  return m && !strcmp(m, "save");
+#else
+  return !strcmp(store_get("maxQuality", "smart"), "save");
+#endif
+}
 static int smart_quality(void) {
 #ifdef SB_BEST_PURE
   const char *m = getenv("SB_MAX_QUALITY");
@@ -228,7 +236,7 @@ static const char *source_filter(void) {
   return store_get("sourceFilter", "natural");
 #endif
 }
-static double direct_margin(void) { return smart_quality() ? 1.35 : 1.15; }
+static double direct_margin(void) { return smart_quality() || save_data() ? 1.35 : 1.15; }
 static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestRate *o, int *resOut) {
   char t[2048], l[2048]; best_stream_info(s, t, sizeof t); lower(t, l, sizeof l); blank(l, "._-[]()");
   int p2p = s->p2p;
@@ -292,7 +300,7 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
   double line = mbps ? mbps : (p2p ? 40 : 100), cap = p2p ? fmin(line, sd > 0 ? 2 + sd * 0.8 : 4) : line; /* a swarm gives roughly 0.8 Mbps a seed (1.5 promised too much: an anime swarm far away, a few seeds, crawled) */
   sc += p2p ? (sd < 0 ? -80 : fmin(45, 7 * log(sd + 1) / M_LN2) - 35) : 40; /* seeds unknown: its health can't be told */
   if (!o) return 1;
-  o->s = s; o->sc = sc; o->need = need; o->cap = cap; o->mute = mute; o->nodec = nodec; if (resOut) *resOut = r;
+  o->s = s; o->sc = sc; o->need = need; o->knownSize = mb > 0; o->cap = cap; o->mute = mute; o->nodec = nodec; if (resOut) *resOut = r;
   /* the summary: "4K  ·  DV HDR10  ·  EAC3 Atmos 5.1  ·  29.3 GB  ·  484 seeds" */
   char parts[5][48]; int np = 0;
   if (*rl) snprintf(parts[np++], 48, "%s", rl);
@@ -319,8 +327,24 @@ static void rel_name(const Stream *s, char *out, size_t cap) { /* the release: t
     sc -= sp * 2; if (l > 8 && sc > bs) { bs = sc; best = p; bl = l; } if (!e) break; p = e + 1; }
   if (best && bs >= 4) { snprintf(out, cap, "%.*s", bl, best); return; }
   out[0] = 0; }
+/* A prediction, independent of the quality preference and automatic pick.
+   Direct files need room for bitrate peaks. Swarm speeds are less stable. */
+static StreamRating stream_rating(double avg, double link, double cap, int p2p,
+                                  int seeds, int uncached, int incompatible) {
+  if (incompatible || (p2p && seeds == 0)) return STREAM_STUTTER;
+  if (avg > 0 && ((link > 0 && avg > link) ||
+      (p2p && seeds > 0 && cap > 0 && avg > cap))) return STREAM_STUTTER;
+  if (!(avg > 0 && link > 0) || uncached || (p2p && seeds < 8))
+    return STREAM_MAY_STUTTER;
+  return avg * (p2p ? 1.6 : 1.35) <= cap ? STREAM_GOOD : STREAM_MAY_STUTTER;
+}
 void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, BestFacts *f) {
-  memset(f, 0, sizeof *f); if (!c) c = best_caps(); if (!c) c = best_max_quality() ? &FALLBACK_4K : &FALLBACK; if (mbps < 0) mbps = best_net_mbps(); if (durMin <= 0) durMin = 110;
+  memset(f, 0, sizeof *f);
+  if (!c) c = best_caps();
+  int knownTV = c && c->maxRes > 0;
+  if (!c) c = best_max_quality() ? &FALLBACK_4K : &FALLBACK;
+  if (mbps < 0) mbps = best_net_mbps();
+  if (durMin <= 0) durMin = 110;
   char t[2048], l[2048]; best_stream_info(s, t, sizeof t); lower(t, l, sizeof l); blank(l, "._-[]()");
   const char *rl = best_res_of(t); int r = res_n(rl); char hd[32], au[32]; best_hdr_of(t, hd, sizeof hd); best_audio_of(t, au, sizeof au);
   { char h2[32]; size_t k = 0; for (const char *p = hd; *p && k + 1 < sizeof h2; ) { if (!strncmp(p, " \xc2\xb7 ", 4)) { h2[k++] = ' '; p += 4; } else h2[k++] = *p++; } h2[k] = 0; snprintf(hd, sizeof hd, "%s", h2); }
@@ -342,10 +366,23 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
   int maxr = c->maxRes ? c->maxRes : 1080;
   int unc = 0; if (!p2p) { char nt[1100], raw[1100]; snprintf(raw, sizeof raw, "%s %s", s->name, s->title); lower(raw, nt, sizeof nt); unc = strstr(nt, "download]") || strstr(nt, "uncached") || strstr(nt, "needs to download") || strstr(nt, "\xe2\x8f\xb3"); }
   int dm = best_dts_mode(), dts = dm != 2 && strstr(au, "DTS") != NULL, thd = strstr(au, "TrueHD") != NULL, cdts = dm == 1 ? 1 : c->dts, mute = ((dts && !cdts) || (thd && !c->truehd)) && !other_audio(l);
-  double need = mb ? mb * 8 / (durMin * 60) * (p2p ? 1.6 : direct_margin()) : 0, /* (the pick's own headroom: the warning agrees with it) */ line = mbps > 0 ? mbps : 0, cap = p2p ? (line > 0 ? fmin(line, sd > 0 ? 2 + sd * 0.8 : 4) : (sd > 0 ? 2 + sd * 0.8 : 0)) : line;
+  double avg = mb > 0 ? mb * 8 / (durMin * 60) : 0;
+  double need = avg * (p2p ? 1.6 : direct_margin());
+  double line = mbps > 0 ? mbps : 0;
+  double swarm = sd > 0 ? 2 + sd * 0.8 : (line > 0 ? 4 : 0);
+  double cap = p2p ? (line > 0 ? fmin(line, swarm) : swarm) : line;
+  int dv5 = !c->dv && !strstr(l, "hdr") && (has_word(l, "dv5") ||
+      ((has_word(l, "dv") || has_word(l, "dovi") || has_word(l, "dolby vision")) &&
+       (has_word(l, "p5") || strstr(l, "profile 5"))));
+  int incompatible = hi10 || r > maxr || (has_word(l, "av1") && !c->av1) ||
+                     (hevc && ten && best_fmt_avoided(FMT_HEVC10)) || dv5;
+  if (s->url[0] || p2p) {
+    f->rating = stream_rating(avg, line, cap, p2p, sd, unc, knownTV && incompatible);
+    if (!knownTV && f->rating == STREAM_GOOD) f->rating = STREAM_MAY_STUTTER;
+  }
   char rb[16]; snprintf(rb, sizeof rb, "%dp", maxr >= 2160 ? 2160 : maxr);
   if (cam) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("Camera recording")); }
-  else if (hi10) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("The video format isn\xe2\x80\x99t supported by this TV")); }
+  else if (hi10 || dv5) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("The video format isn\xe2\x80\x99t supported by this TV")); }
   else if (r > maxr) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T1("Above your TV\xe2\x80\x99s {r}", "r", rb)); }
   else if (has_word(l, "av1") && !c->av1) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("This TV can\xe2\x80\x99t play AV1 video")); }
   else if (hevc && ten && best_fmt_avoided(FMT_HEVC10)) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("This TV can\xe2\x80\x99t play HEVC 10-bit video")); }
@@ -360,7 +397,7 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
    ahead on (30% kept an 80 GB remux off a 100 Mbit/s TV that measures 90), 60% for a torrent, whose swarm is uneven. The first resolution with such a stream wins (its
    best one); when nothing fits anywhere, the lightest stream at the TV's resolution. */
 const Stream *best_pick(const Stream *const *list, int n, double durMin, const TvCaps *c, double mbps, BestRate *out) {
-  int maxQ = best_max_quality(), smart = smart_quality();
+  int maxQ = best_max_quality(), saving = save_data(), smart = saving || smart_quality();
   double margin = direct_margin();
   if (!c) { c = best_caps(); if (!c) c = maxQ ? &FALLBACK_4K : &FALLBACK; }
   if (mbps < 0) mbps = best_net_mbps();
@@ -386,7 +423,20 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
     if (next < 0) { done = 1; break; } cur = next;
     for (int i = 0; i < m; i++) {
       if (tk[i] != cur) continue;
-      if (maxQ && !smart && !rs[i].s->p2p) {
+      if (saving && !rs[i].s->p2p && (mbps <= 0 || rs[i].need * margin <= rs[i].cap)) {
+        /* Different encodes of the same resolution. Prefer measured sizes and
+           avoid trading a sharp copy for a severely compressed one. */
+        int height = cur ? mx + 1 - cur : mx;
+        double floorRate = by_res(height, 12, 8, 4, 2, 1);
+        if (best && best->knownSize != rs[i].knownSize) {
+          if (rs[i].knownSize) best = &rs[i];
+          continue;
+        }
+        int decent = rs[i].need >= floorRate, prev = best && best->need >= floorRate;
+        if (!best || decent > prev || (decent == prev &&
+            (rs[i].need == best->need ? rs[i].sc > best->sc :
+             decent ? rs[i].need < best->need : rs[i].need > best->need))) best = &rs[i];
+      } else if (maxQ && !smart && !rs[i].s->p2p) {
         /* Within the same resolution prefer an encode the measured link can sustain. */
         int fits = mbps <= 0 || rs[i].need * margin <= rs[i].cap;
         int currentFits = best && (mbps <= 0 || best->need * margin <= best->cap);
@@ -416,7 +466,7 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
 
 #ifdef SB_BEST_PURE
 int best_dts_mode(void) { return 0; } /* the scoring test: Auto, as the web app scores */
-int best_max_quality(void) { const char *e = getenv("SB_MAX_QUALITY"); return e && (!strcmp(e, "1") || !strcmp(e, "smart")); }
+int best_max_quality(void) { const char *e = getenv("SB_MAX_QUALITY"); return e && (!strcmp(e, "1") || !strcmp(e, "smart") || !strcmp(e, "save")); }
 int best_clean_source(void) { const char *e = getenv("SB_CLEAN_SOURCE"); return e && !strcmp(e, "1"); }
 #endif
 #ifndef SB_BEST_PURE
@@ -446,7 +496,7 @@ const TvCaps *best_caps(void) {
       caps.dts = best_learned("dts") == 1 || (best_learned("dts") < 0 && js_bool(n, "dtsCfg", 0));
       /* what playback taught: a format this TV refused twice counts as one it can't play (never lock 4K down in maxQuality mode) */
       if (best_fmt_avoided(FMT_AV1)) caps.av1 = 0; if (best_fmt_avoided(FMT_DV)) caps.dv = 0; if (best_fmt_avoided(FMT_HDR)) caps.hdr = 0;
-      if ((!best_max_quality() || smart_quality()) && best_fmt_avoided(FMT_4K) && caps.maxRes > 1080) caps.maxRes = 1080; } } /* the old "dts" (a guess from the webOS release) no longer counts */ /* the old "dts" (a guess from the webOS release) no longer counts */
+      if ((!best_max_quality() || smart_quality() || save_data()) && best_fmt_avoided(FMT_4K) && caps.maxRes > 1080) caps.maxRes = 1080; } } /* the old "dts" (a guess from the webOS release) no longer counts */ /* the old "dts" (a guess from the webOS release) no longer counts */
   if (capsKnown > 0 && caps.dts && best_tv_lacks_dts()) caps.dts = 0; /* (#43: the year known after the caps were read) */
   return capsKnown > 0 ? &caps : NULL;
 }
@@ -720,7 +770,7 @@ unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb
   F.tok = ++tokN; F.on = 1; F.wait = -1; F.t0 = app_now(); F.dur = durMin > 0 ? durMin : 100; F.status = status; F.cb = done; F.ud = ud;
   snprintf(F.type, sizeof F.type, "%s", type); snprintf(F.vid, sizeof F.vid, "%s", vid);
   unsigned tok = F.tok; say();
-  F.quick = strcmp(store_get("sourceStart", "quick"), "full") != 0;
+  F.quick = !save_data() && strcmp(store_get("sourceStart", "quick"), "full") != 0;
   best_caps_probe(on_caps, (void *)(uintptr_t)tok);
   sb_streams_ex(F.type, F.vid, on_part, on_done, on_ans, (void *)(uintptr_t)tok);
   return F.on && F.tok == tok ? tok : 0;

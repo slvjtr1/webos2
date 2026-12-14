@@ -94,12 +94,12 @@ int settings_choices(const char *k, const char **v, const char **lb, int max) { 
 const char *settings_look_default(const char *k) { return look_def(k); }
 static const Opt NC[] = { { "large", "Large" }, { "compact", "Compact" } }, BR[] = { { "100", "100%" }, { "80", "80%" }, { "60", "60%" }, { "40", "40%" } };
 static const Opt START_MODE[] = { { "quick", "Quick start" }, { "full", "Wait for more sources" } };
-static const Opt MQ[] = { { "smart", "Smart" }, { "max", "Maximum" }, { "balanced", "Balanced" } };
+static const Opt MQ[] = { { "smart", "Smart" }, { "max", "Maximum" }, { "balanced", "Balanced" }, { "save", "Data saver" } };
 static const Opt FILTERS[] = { { "natural", "Original" }, { "detail", "Fine detail" }, { "film", "Restored film" }, { "sdr", "Prefer SDR" } };
 /* the player's choices for one of its keys, as Settings lists them, and its default (the Player studio reads them here) */
 int settings_player_choices(const char *k, const char **v, const char **lb, int max, const char **def) {
   static const struct { const char *k; const Opt *o; int n; const char *d; } PL[] = { { "seekStep", SEEK, 5, "10" }, { "aspectMode", ASPECT, 3, "fit" }, { "skipIntro", SKIPO, 3, "auto" }, { "nextCard", NC, 2, "large" },
-    { "maxQuality", MQ, 3, "smart" }, { "sourceFilter", FILTERS, 4, "natural" },
+    { "maxQuality", MQ, 4, "smart" }, { "sourceFilter", FILTERS, 4, "natural" },
     { "subtitleSize", SIZES, 11, "2" }, { "subsColor", COLORS, 3, "#ffffff" }, { "subsOutlineColor", OUTL, 2, "#000000" }, { "subsBgStyle", BGS, 3, "0" }, { "subsBright", BR, 4, "100" }, { "subsAssStyle", ASSO, 2, "styled" }, { "seekPreviews", OO, 2, "true" }, { "showChapters", OO, 2, "true" }, { "seekPreviewsWait", PWO, 7, "false" } };
   for (size_t i = 0; i < sizeof PL / sizeof PL[0]; i++) if (!strcmp(PL[i].k, k)) { int n = PL[i].n < max ? PL[i].n : max; for (int j = 0; j < n; j++) { if (v) v[j] = PL[i].o[j].v; if (lb) lb[j] = PL[i].o[j].lb; } if (def) *def = PL[i].d; return n; }
   if (def) *def = ""; return 0; }
@@ -295,7 +295,7 @@ static void build(void) {
   set_s(&lookB[3], "trailerPlace", "Where", "Behind Home fills the screen; In the poster grows the poster you rest on", TRP, 2, look_def("trailerPlace")); lookB[3].sub = 1;
   set_s(&playBase[4], "autoBest", "Play the best stream automatically", "", OO, 2, "false");
   set_s(&playBase[18], "sourceStart", "Source selection", "Quick start can play a suitable full-resolution direct stream while slower addons are still responding", START_MODE, 2, "quick");
-  set_s(&playBase[16], "maxQuality", "Stream quality", "Smart leaves extra bandwidth for bitrate peaks. Maximum prioritizes resolution", MQ, 3, "smart");
+  set_s(&playBase[16], "maxQuality", "Stream quality", "Smart allows for bitrate peaks. Data saver prefers smaller direct files at the same resolution", MQ, 4, "smart");
   set_s(&playBase[17], "sourceFilter", "Source filter", "Ranks automatic picks by detail, restoration or SDR. TV picture settings stay unchanged", FILTERS, 4, "natural");
   set_s(&playBase[19], "smartCache", "Smart cache", "Read ahead in memory for direct files and allow adaptive HLS quality", OO, 2, "true");
   set_s(&playBase[15], "playFromHome", "Play from Home", "OK on a poster starts it at once; hold OK for its page", OO, 2, "false"); playBase[15].sub = 1;

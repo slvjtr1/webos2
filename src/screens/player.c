@@ -37,8 +37,10 @@
 #include "core/prevspike.h"
 #include "core/seekprev.h"
 #include "core/mkvsubs.h"
+#include "core/voicesync.h"
 #include "core/picsubs.h"
 #include "core/best.h"
+#include "ui/source_badge.h"
 #include "core/trailer.h"
 #include "core/tmdb.h"
 #include "core/audorig.h"
@@ -811,31 +813,97 @@ static void load_emb_tracks(void) {
   if (!P.autoSubDone) auto_sub(); if (sig2 != sig) refresh_tray(4);
 }
 
-/* ---- Auto-sync: the subtitle on (a downloaded one) lined up with the file's own subtitle tracks, read near the
-   playhead by the Matroska reader (any language: only when lines are spoken matters). They are waited for while they
-   are being read (a torrent brings them in as its pieces arrive), up to 45 s; the matching then runs on a thread of
-   its own (core/subsync). The answer applies to the lines' original times (running it again never adds up), the delay
-   goes back to 0, Reset undoes it. This TV hands its sound to the screen's own decoder, so there is no audio to match
-   against: a file with no text tracks (most HTTP and debrid files) is matched against another subtitle made for this
-   file instead, found and read by the job itself; nothing of the kind: nothing to sync against. ---- */
+/* Manual Auto-sync can sample the selected audio already crossing the MKV
+   relay. The existing text match remains available on every device. */
+static struct {
+  int on, track, matched;
+  double until, lastPos, delay;
+  VoiceDrift drift;
+} VS;
 static struct { SubSync *job; int phase; /* 0 idle, 1 waiting for the reference, 2 matching */ int stage; double t0, nextAt, center; char st[160]; double *base; int nbase;
   int quiet, autoWant; unsigned autoTok; double autoAt; /* quiet: the check of a subtitle the app chose by itself, unseen unless it fixes something */
   double f, d; /* the sync applied: line times = original * f + d */ } SY;
 /* a film time on the downloaded subtitle's own timeline (styled drawing): the sync applied undone; rate: its seconds per film second */
 static double sync_map(double t, double *rate) { if (SY.base && SY.nbase == P.ncues && SY.f > 0) { *rate = 1 / SY.f; return (t - SY.d) / SY.f; } *rate = 1; return t; }
 static void sync_stop(int keepTimes) {
+  voice_stop();
+  memset(&VS, 0, sizeof VS);
+  SY.autoWant = 0;
   if (SY.job) { subsync_drop(SY.job); SY.job = NULL; } SY.phase = 0; SY.st[0] = 0; SY.quiet = 0;
   if (!keepTimes) { free(SY.base); SY.base = NULL; SY.nbase = 0; }
 }
-static void sync_end(const char *why) { if (SY.job) { subsync_drop(SY.job); SY.job = NULL; } SY.phase = 0; if (!SY.quiet) snprintf(SY.st, sizeof SY.st, "%s", why); fprintf(stderr, "[subsync] %s%s\n", SY.quiet ? "(by itself) " : "", why); SY.quiet = 0; refresh_tray(4); }
+static void sync_end(const char *why) {
+  if (VS.on && !VS.matched) why = T("Checking audio…");
+  if (SY.job) { subsync_drop(SY.job); SY.job = NULL; } SY.phase = 0; if (!SY.quiet) snprintf(SY.st, sizeof SY.st, "%s", why); fprintf(stderr, "[subsync] %s%s\n", SY.quiet ? "(by itself) " : "", why); SY.quiet = 0; refresh_tray(4); }
 static void sync_undo(void) { /* Reset: the lines' own times again */
   if (SY.base && SY.nbase == P.ncues) { for (int i = 0; i < P.ncues; i++) { P.cues[i].s = SY.base[2 * i]; P.cues[i].e = SY.base[2 * i + 1]; } cueTimesGen++; }
   sync_stop(0);
 }
+/* Keep one copy of the original times for Reset and styled subtitles. */
+static int sync_apply(double factor, double shift) {
+  if (!P.cues || P.ncues <= 0) return 0;
+  if (!SY.base || SY.nbase != P.ncues) {
+    double *base = malloc((size_t)P.ncues * 2 * sizeof *base);
+    if (!base) return 0;
+    free(SY.base); SY.base = base; SY.nbase = P.ncues;
+    for (int i = 0; i < P.ncues; i++) {
+      base[2*i] = P.cues[i].s;
+      base[2*i+1] = P.cues[i].e;
+    }
+  }
+  for (int i = 0; i < P.ncues; i++) {
+    P.cues[i].s = SY.base[2*i] * factor + shift;
+    P.cues[i].e = SY.base[2*i+1] * factor + shift;
+  }
+  cueTimesGen++; SY.f = factor; SY.d = shift; P.subDelay = 0;
+  VS.matched = 1; VS.delay = 0;
+  return 1;
+}
+static int sync_track(void) { return P.curAud >= 0 ? P.curAud : video_audio_current(); }
+static void voice_begin(void) {
+  voice_stop();
+  memset(&VS, 0, sizeof VS);
+  if (!mkv || !P.relay[0] || P.relayOff || P.dts.conv || P.ncues < 5) return;
+  MkvAudio ma[16]; VidTrack tracks[16];
+  int count = mkv_audio_tracks(mkv, ma, 16), ord = count == 1 ? 0 : -1;
+  VS.track = sync_track();
+  if (count > 1 && count < 16 && video_audio_tracks(tracks, 16) == count)
+    for (int i = 0; i < count; i++) if (tracks[i].idx == VS.track) ord = i;
+  if (ord < 0) return;
+  VS.lastPos = video_time(); VS.delay = P.subDelay;
+  mkv_voice_start(mkv, ord, VS.lastPos);
+  VS.on = voice_active() != 0;
+  VS.until = now_() + 90;
+}
+static void voice_tick(void) {
+  if (!VS.on) return;
+  double pos = video_time();
+  if (!voice_active() || !mkv || !P.relay[0] || P.relayOff || P.dts.conv ||
+      VS.track != sync_track() || P.subDelay != VS.delay || fabs(pos - VS.lastPos) > 6 ||
+      (!VS.matched && now_() > VS.until)) {
+    voice_stop(); VS.on = 0;
+    if (!SY.phase && !VS.matched) sync_end(T("Not sure: unchanged"));
+    return;
+  }
+  VS.lastPos = pos;
+  if (SY.phase) return;
+  VoiceWindow w;
+  if (!voice_take(&w) || fabs(w.start - pos) > 120) return;
+  double delta, step;
+  if (!voice_match(&w, P.cues, P.ncues, &delta)) { VS.drift.count = 0; return; }
+  int first = !VS.matched;
+  if (first) step = delta;
+  else if (!voice_confirm(&VS.drift, w.start, delta, &step)) return;
+  if (!sync_apply(SY.base ? SY.f : 1, (SY.base ? SY.d : 0) + step)) return;
+  if (first) { sync_end(T("Audio synced")); toast(SY.st, 3000, NULL); }
+}
 static void sync_run(void) {
+  if (strncmp(P.curSub, "ext:", 4) || P.isTrailer) return;
+  if (VS.on && !VS.matched && !SY.phase) { sync_stop(1); refresh_tray(4); return; }
+  SY.autoWant = 0;
+  if (!SY.phase || SY.quiet) voice_begin();
   if (SY.phase && SY.quiet) { SY.quiet = 0; snprintf(SY.st, sizeof SY.st, "%s", SY.phase == 2 ? (SY.stage ? T("Looking for a matching subtitle…") : T("Syncing…")) : T("Syncing…")); refresh_tray(4); return; } /* the check the app was making by itself: now shown */
   if (SY.phase) { sync_stop(1); refresh_tray(4); return; } /* pressed again while it runs: it stops */
-  if (strncmp(P.curSub, "ext:", 4) || P.isTrailer) return;
   SY.phase = 1; SY.t0 = now_(); SY.nextAt = 0; SY.center = video_time(); snprintf(SY.st, sizeof SY.st, "%s", T("Syncing…")); refresh_tray(4);
   fprintf(stderr, "[subsync] asked at %.0f s\n", SY.center);
 }
@@ -877,7 +945,7 @@ static void sync_auto_tick(void) {
   fprintf(stderr, "[sync] checking the subtitle chosen at the start, by itself (at %.0f s)\n", SY.center);
 }
 static void sync_tick(void) {
-  sync_auto_tick(); if (!SY.phase) return;
+  voice_tick(); sync_auto_tick(); if (!SY.phase) return;
   if (SY.phase == 2) { SyncResult r; if (!subsync_poll(SY.job, &r)) { int sg = subsync_stage(SY.job); if (sg != SY.stage) { SY.stage = sg; if (!SY.quiet) { snprintf(SY.st, sizeof SY.st, "%s", sync_wait_txt(sg)); refresh_tray(4); } } return; }
     subsync_drop(SY.job); SY.job = NULL;
     if (r.st == SYNC_NOREF) { sync_end(T("Nothing to sync against")); return; }
@@ -885,11 +953,7 @@ static void sync_tick(void) {
     if (r.st != SYNC_OK) { sync_end(T("Not sure: unchanged")); return; }
     double at = video_time(), sh = at * (r.f - 1) + r.d; /* the shift where it is watched (a speed fix moves it along the film) */
     if (SY.quiet && (P.subDelay != 0 || (fabs(sh) < 0.5 && fabs(r.f - 1) < 0.0005))) { fprintf(stderr, "[sync] (by itself) %s: left as it is\n", P.subDelay != 0 ? "a delay was set meanwhile" : "already in sync"); sync_end(""); return; }
-    if (!SY.base || SY.nbase != P.ncues) { free(SY.base); SY.base = malloc((size_t)(P.ncues ? P.ncues : 1) * 2 * sizeof *SY.base); SY.nbase = SY.base ? P.ncues : 0;
-      for (int i = 0; i < SY.nbase; i++) { SY.base[2 * i] = P.cues[i].s; SY.base[2 * i + 1] = P.cues[i].e; } }
-    if (!SY.base) { sync_end(T("Couldn’t sync")); return; }
-    for (int i = 0; i < P.ncues; i++) { P.cues[i].s = SY.base[2 * i] * r.f + r.d; P.cues[i].e = SY.base[2 * i + 1] * r.f + r.d; } cueTimesGen++; SY.f = r.f; SY.d = r.d;
-    P.subDelay = 0;
+    if (!sync_apply(r.f, r.d)) { sync_end(T("Couldn’t sync")); return; }
     char n[24]; snprintf(n, sizeof n, "%s%.1f", sh >= 0 ? "+" : "", sh); char st[160]; snprintf(st, sizeof st, "%s %s%s%s", T("Synced"), T1("{n} s", "n", n), fabs(r.f - 1) > 0.001 ? "  ·  " : "", fabs(r.f - 1) > 0.001 ? T("speed fixed") : "");
     int q = SY.quiet; SY.quiet = 0; sync_end(st); toast(q ? T1("Subtitles synced {n} s", "n", n) : SY.st, 3000, NULL); return; }
   if (now_() < SY.nextAt) return; SY.nextAt = now_() + 0.5;
@@ -3480,14 +3544,15 @@ static void draw_srcs(float ix, float top, float W) {
       float l1 = y + 16 + (SN_LH - LN) / 2, l2 = y + 16 + SN_LH + 4 + (SD_LH - LD) / 2, right = RW - 22;
       if (on && r->k != 6) { float nw; const char *now = playing_tag(&nw); gfx_rrect(right - nw, y + 16 + SN_LH / 2 - (8 + text_line_height(20)) / 2, nw, 8 + text_line_height(20), 11, ACC); text_draw(now, right - nw + 13, y + 16 + SN_LH / 2 - (8 + text_line_height(20)) / 2 + 4, 20, 800, ACC_FG, 1, 0, ALIGN_LEFT); right -= nw + 16; }
       const char *nm = st->name[0] ? st->name : st->addon; char first[200]; { const char *e = strchr(nm, '\n'); snprintf(first, sizeof first, "%.*s", e ? (int)(e - nm) : (int)strlen(nm), nm); }
+      float badge = source_badge(bf->rating, RW - 22, l2 + LD / 2, 0);
       if (r->k == 6 || r->k == 7) { /* pinned: what it is, then its facts and size */
         const char *lb = r->k == 6 ? T("Now playing") : T("Best fit for this TV"); icon_draw("play", 22, y + 16 + (SN_LH - 26) / 2, 26, ACC3);
         text_draw(lb, 22 + 36, l1, SN_PX, 700, ACC3, 0.2f, right - 22 - 36 - 10, ALIGN_LEFT);
-        char ln[300]; snprintf(ln, sizeof ln, "%s%s%s", bf->facts[0] ? bf->facts : first, bf->meta[0] ? "  \xc2\xb7  " : "", bf->meta); text_draw(ln, 22, l2, SD_PX, 500, WHITE_A(210), 0, RW - 44, ALIGN_LEFT); }
+        char ln[300]; snprintf(ln, sizeof ln, "%s%s%s", bf->facts[0] ? bf->facts : first, bf->meta[0] ? "  \xc2\xb7  " : "", bf->meta); text_draw(ln, 22, l2, SD_PX, 500, WHITE_A(210), 0, RW - 44 - badge, ALIGN_LEFT); }
       else {
         float mw = bf->meta[0] ? text_width(bf->meta, SD_PX, 600, 0) : 0; if (mw) text_draw(bf->meta, right, l1 + (LN - LD) / 2, SD_PX, 600, WHITE_A(185), 0, 0, ALIGN_RIGHT);
         text_draw(bf->facts[0] ? bf->facts : first, 22, l1, SN_PX, 700, bf->facts[0] ? ACC3 : WHITE_A(240), 0.2f, right - 22 - (mw ? mw + 24 : 0), ALIGN_LEFT);
-        char rl[300]; snprintf(rl, sizeof rl, "%s", bf->rel[0] ? bf->rel : bf->facts[0] ? first : st->addon); text_draw(rl, 22, l2, SD_PX, 400, WHITE_A(155), 0, RW - 44, ALIGN_LEFT); }
+        char rl[300]; snprintf(rl, sizeof rl, "%s", bf->rel[0] ? bf->rel : bf->facts[0] ? first : st->addon); text_draw(rl, 22, l2, SD_PX, 400, WHITE_A(155), 0, RW - 44 - badge, ALIGN_LEFT); }
       if (bf->warn[0]) { float wy = y + 16 + SN_LH + 4 + SD_LH + 4; icon_draw("minus", 22, wy + (SD_LH - 22) / 2, 22, CORAL); text_draw(bf->warn, 22 + 32, wy + (SD_LH - text_line_height(22)) / 2, 22, 700, CORAL, 0, RW - 44 - 32, ALIGN_LEFT); }
       if (bf->out && !f) gfx_opacity_pop(); }
     gfx_opacity_pop(); }
@@ -3611,11 +3676,28 @@ static void draw_tray(void) {
         if (it->k == 1) { ph_box(6, yy, CPW, 58, 20); continue; } /* still being found: the waiting look */
         if (it->grey) gfx_opacity_push(0.38f); /* (what these subtitles can't take) */
         if (!f) gfx_rrect(6, yy, CPW, h, 20, WHITE_A(18));
+        int goodSub = 0;
+        if (it->ls == 2 && it->i >= 0 && it->i < P.nAdx && P.adx) {
+          const SubEntry *e = &P.adx[it->i];
+          goodSub = e->from == SUB_ADDON && !e->forced && !strcmp(it->u, e->url) &&
+                    (e->hm || (VS.matched && P.subDelay == 0 && sub_is(2, e)));
+          if (goodSub) {
+            gfx_ring(6, yy, CPW, h, 20, 5, RGBA(43, 255, 131, 55));
+            gfx_ring(7, yy + 1, CPW - 2, h - 2, 19, 2, RGB(43, 255, 131));
+          }
+        }
         float tx = 6 + (it->tool ? 18 : 14); if (!it->tool) { if (it->spin) { float cx = tx + 12, cy = yy + h / 2; gfx_ring(cx - 11, cy - 11, 22, 22, 11, 3, WHITE_A(51)); float ph = clock_ph(0.9) * 6.2832f; for (int q = 0; q <= 8; q++) { float an = ph - 2.356f + 1.5708f * q / 8; gfx_circle(cx + cosf(an) * 9.5f, cy + sinf(an) * 9.5f, 1.5f, ACC2); } } /* chosen, its lines still loading: the notes' spinner in place of the tick */
           else if (item_on(it)) icon_draw("check", tx + 1, yy + h / 2 - 11, 22, col_alpha(ACC2, i == TM.onIdx[c] ? TM.chkA[c].v : 1)); tx += 24 + 12; }
         /* a value that cycles: its dots under it, the lit one gliding along; a value just changed fades up */
         int dk = !it->tool ? 0 : !strcmp(it->u, "size") ? 1 : !strcmp(it->u, "color") ? 2 : !strcmp(it->u, "bg") ? 3 : 0; float va = TM.vkC == c && it->tool && !strcmp(TM.vkU, it->u) ? TM.vkA.v : 1, vy0 = dk ? -5 : 0;
         float right = 6 + CPW - 18; if (dk == 2 || dk == 3) { swatch_draw(dk - 2, dk == 2 ? (color_idx() < 0 ? 0 : color_idx()) : bg_idx(), right - 13, yy + h / 2, 13); right -= 26 + 10; }
+        if (goodSub) {
+          const char *label = T("Good");
+          float pw = text_width(label, 18, 700, 0) + 18;
+          gfx_rrect(right - pw, yy + h/2 - 14, pw, 28, 14, RGB(43, 255, 131));
+          text_draw(label, right - pw/2, yy + h/2 - text_line_height(18)/2.f, 18, 700, RGB(0, 24, 12), 0, 0, ALIGN_CENTER);
+          right -= pw + 8;
+        }
         if (it->vl[0]) { if (it->vw <= 0) it->vw = text_width(it->vl, 22, it->vwt ? it->vwt : 700, 0); float vw = it->vw; text_draw(it->vl, right, yy + h / 2 - text_line_height(22) / 2.0f + vy0 + 6 * (1 - va), 22, it->vwt ? it->vwt : 700, col_alpha(ACC3, va), 0, 0, ALIGN_RIGHT);
           if (dk == 1) cycle_dots(dk, SUB_NSIZES, size_idx(), right, yy + h / 2 + 14, 9, 2.5f, WHITE_A(64), ACC3, 1);
           right -= vw + 10; }

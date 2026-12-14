@@ -94,7 +94,7 @@ static void scene_start(GLuint tex, float asp) {
   bake(l, tex, asp); if (!l->ok) { SS.nextAt = app_now() + 0.6; return; }
   l->kb = SS.scene % 2; l->at = app_now(); tween_set(&l->a, 0); tween_to(&l->a, 1, 1.8f, EASE_IN_OUT);
   tween_to(&SS.L[SS.top].a, 0, 1.8f, EASE_IN_OUT); SS.top = nx; /* the one fading away keeps drifting */
-  SS.sceneAt = app_now(); SS.nextAt = SS.sceneAt + 12.2; SS.infoOut = 0; SS.infoWant = 0;
+  SS.sceneAt = app_now(); SS.nextAt = SS.sceneAt + (app_now() - onAt > 120 ? 60 : 24); SS.infoOut = 0; SS.infoWant = 0;
   /* the title shown goes with its picture (both fading as the next one comes in), then the next title fades in */
   if (SS.infoA.v > 0.001f) { tween_to(&SS.infoA, 0, 0.8f, EASE_IN_OUT); tween_to(&SS.infoY, 16, 1.0f, EASE_OUT); SS.infoSwapAt = SS.sceneAt + 0.85; } else { SS.infoSwapAt = 0; info_set(); }
 }
