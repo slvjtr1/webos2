@@ -1,7 +1,7 @@
 /* The best stream for this TV: Settings > Playback > "Play the best stream automatically". Play starts,
    without the list, the stream that suits this TV and this connection. What the TV can show and decode is
    asked once (its panel, HDR / Dolby Vision, the codecs its media engine takes), the connection is measured
-   once when the setting is switched on. Each stream is read from its own text: resolution, HDR, audio,
+   in the background when stale or on request. Each stream is read from its own text: resolution, HDR, audio,
    source, size (with the running time: its bitrate), seeds. Debrid files are taken at the best quality the
    TV and the line carry, torrents need live peers. The scoring is the web app's, number for number. */
 #include "core/best.h"
@@ -12,6 +12,7 @@
 #include <math.h>
 #ifndef SB_BEST_PURE
 #include "core/app.h"
+#include "core/link_probe.h"
 #include "core/json.h"
 #include "core/net.h"
 #include "core/store.h"
@@ -62,6 +63,7 @@ void best_stream_info(const Stream *s, char *out, size_t cap) {
 
 const char *best_res_of(const char *label) {
   char s[2048]; lower(label, s, sizeof s);
+  if (strstr(s, "4320p") || has_word(s, "8k")) return "8K";
   if (strstr(s, "2160p") || has_word(s, "4k") || has_word(s, "uhd")) return "4K";
   if (strstr(s, "1440p") || has_word(s, "2k")) return "1440p";
   if (strstr(s, "1080p") || has_word(s, "fhd")) return "1080p";
@@ -121,7 +123,7 @@ static double size_mb(const char *t) {
     int ul = !strncmp(u, "gb", 2) ? 2 : !strncmp(u, "gib", 3) ? 3 : !strncmp(u, "mb", 2) ? 2 : !strncmp(u, "mib", 3) ? 3 : 0;
     if (!ul || wch((unsigned char)e[ul])) continue;
     char num[48]; size_t n = (size_t)(q - p) < sizeof num - 1 ? (size_t)(q - p) : sizeof num - 1; memcpy(num, p, n); num[n] = 0; char *c = strchr(num, ','); if (c) *c = '.';
-    double v = atof(num); return u[0] == 'g' ? v * 1024 : v;
+    double v = atof(num); return v * (u[0] == 'g' ? 1000 : 1) * (ul == 3 ? (u[0] == 'g' ? 1.073741824 : 1.048576) : 1);
   }
   return 0;
 }
@@ -138,7 +140,7 @@ static int seeds_of(const char *t) {
   for (const char *p = t; *p; p++) { if (!is_dig((unsigned char)*p)) continue; const char *q = p; while (is_dig((unsigned char)*q)) q++; while (*q == ' ') q++; if (ci_eq(q, "seed")) return num_at(p); }
   return -1;
 }
-static int res_n(const char *r) { return !strcmp(r, "4K") ? 2160 : !strcmp(r, "1440p") ? 1440 : !strcmp(r, "1080p") ? 1080 : !strcmp(r, "720p") ? 720 : !strcmp(r, "SD") ? 480 : 0; }
+static int res_n(const char *r) { return !strcmp(r, "8K") ? 4320 : !strcmp(r, "4K") ? 2160 : !strcmp(r, "1440p") ? 1440 : !strcmp(r, "1080p") ? 1080 : !strcmp(r, "720p") ? 720 : !strcmp(r, "SD") ? 480 : 0; }
 static double by_res(int r, double r2160, double r1440, double r1080, double r720, double r480) { return r == 2160 ? r2160 : r == 1440 ? r1440 : r == 1080 ? r1080 : r == 720 ? r720 : r480; }
 /* Number#toFixed(1): half-way cases round up on the exact decimal value, as the web shows sizes */
 static void to_fixed1(double v, char *out, size_t cap) {
@@ -212,6 +214,9 @@ static int lang_score(const char *raw, const char *l) { int ia = lang_index(pref
   if (ia >= 0 && m) { if (m & (1ull << ia)) sc += 60; else if (ie >= 0 && (m & (1ull << ie))) sc += 0; else if (multi) sc -= 20; else sc -= 160; } /* the user's audio named: first; else English (as one with none named, the original); only others named: last */
   if (is >= 0 && is != ia) { const char *sw[] = { "vost", "vostfr", "subbed", "subs", "sub", NULL }; int subWord = 0; for (int k = 0; sw[k]; k++) if (has_word(l, sw[k])) subWord = 1; if (subWord && (m & (1ull << is))) sc += 12; }
   return sc; }
+#ifndef SB_BEST_PURE
+static int panelVerified;
+#endif
 static int save_data(void) {
 #ifdef SB_BEST_PURE
   const char *m = getenv("SB_MAX_QUALITY");
@@ -297,7 +302,7 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
     sc += fmin(maxQ ? 36 : 18, need / by_res(rr, maxQ ? 35 : 20, 10, 6, 3, 1.5) * (maxQ ? 16 : 8)); /* more bitrate for the same picture: better */
     if (cleanS && need < by_res(rr, 12.0, 6.0, 3.5, 1.8, 0.9)) sc -= 25; /* low-bitrate re-encodes carry visible noise/blocking */
   }
-  double line = mbps ? mbps : (p2p ? 40 : 100), cap = p2p ? fmin(line, sd > 0 ? 2 + sd * 0.8 : 4) : line; /* a swarm gives roughly 0.8 Mbps a seed (1.5 promised too much: an anime swarm far away, a few seeds, crawled) */
+  double line = mbps > 0 ? mbps : (smart_quality() || save_data() ? 25 : p2p ? 40 : 100), cap = p2p ? fmin(line, sd > 0 ? 2 + sd * 0.8 : 4) : line; /* a swarm gives roughly 0.8 Mbps a seed (1.5 promised too much: an anime swarm far away, a few seeds, crawled) */
   sc += p2p ? (sd < 0 ? -80 : fmin(45, 7 * log(sd + 1) / M_LN2) - 35) : 40; /* seeds unknown: its health can't be told */
   if (!o) return 1;
   o->s = s; o->sc = sc; o->need = need; o->knownSize = mb > 0; o->cap = cap; o->mute = mute; o->nodec = nodec; if (resOut) *resOut = r;
@@ -306,7 +311,7 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
   if (*rl) snprintf(parts[np++], 48, "%s", rl);
   if (hd[0]) { char h2[32]; size_t k = 0; for (const char *p = hd; *p && k + 1 < sizeof h2; ) { if (!strncmp(p, " \xc2\xb7 ", 4)) { h2[k++] = ' '; p += 4; } else h2[k++] = *p++; } h2[k] = 0; snprintf(parts[np++], 48, "%s", h2); }
   if (au[0]) snprintf(parts[np++], 48, "%s", au);
-  if (mb) { if (mb >= 1024) { char f[32]; to_fixed1(mb / 1024, f, sizeof f); snprintf(parts[np++], 48, "%s GB", f); } else snprintf(parts[np++], 48, "%.0f MB", floor(mb + 0.5)); }
+  if (mb) { if (mb >= 1000) { char f[32]; to_fixed1(mb / 1000, f, sizeof f); snprintf(parts[np++], 48, "%s GB", f); } else snprintf(parts[np++], 48, "%.0f MB", floor(mb + 0.5)); }
   if (p2p) { if (sd >= 0) { char n[16]; snprintf(n, sizeof n, "%d", sd); snprintf(parts[np++], 48, "%s", T1("{n} seeds", "n", n)); } } else snprintf(parts[np++], 48, "%s", T("Direct"));
   size_t k = 0; o->sum[0] = 0; for (int i = 0; i < np; i++) k += snprintf(o->sum + k, k < sizeof o->sum ? sizeof o->sum - k : 0, "%s%s", i ? "  \xc2\xb7  " : "", parts[i]);
   return 1;
@@ -316,7 +321,7 @@ static const TvCaps FALLBACK_4K = { 2160, 0, 0, 0, 0, 0 };
 /* c NULL: the kept caps, else a 1080p/2160p panel (a caller asking only for the summary line); mbps < 0: the measured speed */
 int best_rate(const Stream *s, const TvCaps *c, double mbps, double durMin, BestRate *out) {
   if (!c) c = best_caps(); if (!c) c = best_max_quality() ? &FALLBACK_4K : &FALLBACK; if (mbps < 0) mbps = best_net_mbps();
-  return rate(s, c, mbps, durMin, out, NULL); }
+  return rate(s, c, mbps, durMin > 0 ? durMin : 100, out, NULL); }
 /* what a list shows of a stream (the player's sources): its facts, size and source, the release's name, and the one
    thing that matters most for this TV, if any (out: it won't play here at all). Read as the score reads it */
 static const char *const LANG2[] = { "EN", "FR", "ES", "DE", "IT", "PT", "RU", "UK", "PL", "TR", "AR", "NL", "HI", "JA", "KO", "ZH", "SV", "HE", "HU", "CS", "SK", "RO", "EL", "BG", "SR", "HR", "DA", "NO", "FI", "ID", "VI", "FA" };
@@ -329,22 +334,26 @@ static void rel_name(const Stream *s, char *out, size_t cap) { /* the release: t
   out[0] = 0; }
 /* A prediction, independent of the quality preference and automatic pick.
    Direct files need room for bitrate peaks. Swarm speeds are less stable. */
-static StreamRating stream_rating(double avg, double link, double cap, int p2p,
-                                  int seeds, int uncached, int incompatible) {
-  if (incompatible || (p2p && seeds == 0)) return STREAM_STUTTER;
-  if (avg > 0 && ((link > 0 && avg > link) ||
-      (p2p && seeds > 0 && cap > 0 && avg > cap))) return STREAM_STUTTER;
-  if (!(avg > 0 && link > 0) || uncached || (p2p && seeds < 8))
-    return STREAM_MAY_STUTTER;
-  return avg * (p2p ? 1.6 : 1.35) <= cap ? STREAM_GOOD : STREAM_MAY_STUTTER;
+static StreamRating stream_rating(double avg, double link, int p2p, int seeds,
+                                  int uncached, int incompatible, int uncertain) {
+  if (incompatible) return STREAM_UNSUPPORTED;
+  if (p2p && seeds == 0) return STREAM_STUTTER;
+  if (!(avg > 0 && link > 0)) return STREAM_UNKNOWN;
+  if (avg > link) return STREAM_STUTTER;
+  if (uncached || (p2p && seeds >= 0 && seeds < 8)) return STREAM_MAY_STUTTER;
+  /* Seed counts and an Internet speed test cannot measure a swarm. */
+  if (p2p || uncertain) return STREAM_UNKNOWN;
+  return avg * 1.35 <= link ? STREAM_GOOD : STREAM_MAY_STUTTER;
 }
 void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, BestFacts *f) {
   memset(f, 0, sizeof *f);
   if (!c) c = best_caps();
   int knownTV = c && c->maxRes > 0;
+#ifndef SB_BEST_PURE
+  knownTV = knownTV && panelVerified;
+#endif
   if (!c) c = best_max_quality() ? &FALLBACK_4K : &FALLBACK;
   if (mbps < 0) mbps = best_net_mbps();
-  if (durMin <= 0) durMin = 110;
   char t[2048], l[2048]; best_stream_info(s, t, sizeof t); lower(t, l, sizeof l); blank(l, "._-[]()");
   const char *rl = best_res_of(t); int r = res_n(rl); char hd[32], au[32]; best_hdr_of(t, hd, sizeof hd); best_audio_of(t, au, sizeof au);
   { char h2[32]; size_t k = 0; for (const char *p = hd; *p && k + 1 < sizeof h2; ) { if (!strncmp(p, " \xc2\xb7 ", 4)) { h2[k++] = ' '; p += 4; } else h2[k++] = *p++; } h2[k] = 0; snprintf(hd, sizeof hd, "%s", h2); }
@@ -354,7 +363,7 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
   const char *parts[4]; int np = 0; if (*rl) parts[np++] = rl; if (hd[0]) parts[np++] = hd; if (au[0]) parts[np++] = au; if (lg[0]) parts[np++] = lg;
   { size_t k = 0; for (int i = 0; i < np; i++) k += snprintf(f->facts + k, k < sizeof f->facts ? sizeof f->facts - k : 0, "%s%s", i ? "  \xc2\xb7  " : "", parts[i]); }
   double mb = s->size > 0 ? s->size / 1e6 : size_mb(t); int p2p = s->p2p, sd = p2p ? seeds_of(t) : -1;
-  { char sz[24] = "", so[48]; if (mb >= 1024) { char g[16]; to_fixed1(mb / 1024, g, sizeof g); snprintf(sz, sizeof sz, "\xe2\x80\x8e%s GB", g); } else if (mb > 0) snprintf(sz, sizeof sz, "\xe2\x80\x8e%.0f MB", floor(mb + 0.5)); /* (a left-to-right mark first: in a right-to-left line the figure and its unit stay "61.7 GB") */
+  { char sz[24] = "", so[48]; if (mb >= 1000) { char g[16]; to_fixed1(mb / 1000, g, sizeof g); snprintf(sz, sizeof sz, "\xe2\x80\x8e%s GB", g); } else if (mb > 0) snprintf(sz, sizeof sz, "\xe2\x80\x8e%.0f MB", floor(mb + 0.5)); /* (a left-to-right mark first: in a right-to-left line the figure and its unit stay "61.7 GB") */
     if (p2p) { if (sd >= 0) { char n[16]; snprintf(n, sizeof n, "%d", sd); snprintf(so, sizeof so, "%s", T1("{n} seeds", "n", n)); } else snprintf(so, sizeof so, "%s", T("Torrents")); } else snprintf(so, sizeof so, "%s", T("Direct"));
     snprintf(f->meta, sizeof f->meta, "%s%s%s", sz, sz[0] ? "  \xc2\xb7  " : "", so); }
   rel_name(s, f->rel, sizeof f->rel);
@@ -366,30 +375,29 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
   int maxr = c->maxRes ? c->maxRes : 1080;
   int unc = 0; if (!p2p) { char nt[1100], raw[1100]; snprintf(raw, sizeof raw, "%s %s", s->name, s->title); lower(raw, nt, sizeof nt); unc = strstr(nt, "download]") || strstr(nt, "uncached") || strstr(nt, "needs to download") || strstr(nt, "\xe2\x8f\xb3"); }
   int dm = best_dts_mode(), dts = dm != 2 && strstr(au, "DTS") != NULL, thd = strstr(au, "TrueHD") != NULL, cdts = dm == 1 ? 1 : c->dts, mute = ((dts && !cdts) || (thd && !c->truehd)) && !other_audio(l);
-  double avg = mb > 0 ? mb * 8 / (durMin * 60) : 0;
-  double need = avg * (p2p ? 1.6 : direct_margin());
+  double avg = mb > 0 && durMin > 0 ? mb * 8 / (durMin * 60) : 0;
+  double need = avg * (p2p ? 1.6 : 1.35);
   double line = mbps > 0 ? mbps : 0;
-  double swarm = sd > 0 ? 2 + sd * 0.8 : (line > 0 ? 4 : 0);
-  double cap = p2p ? (line > 0 ? fmin(line, swarm) : swarm) : line;
   int dv5 = !c->dv && !strstr(l, "hdr") && (has_word(l, "dv5") ||
       ((has_word(l, "dv") || has_word(l, "dovi") || has_word(l, "dolby vision")) &&
        (has_word(l, "p5") || strstr(l, "profile 5"))));
   int incompatible = hi10 || r > maxr || (has_word(l, "av1") && !c->av1) ||
                      (hevc && ten && best_fmt_avoided(FMT_HEVC10)) || dv5;
   if (s->url[0] || p2p) {
-    f->rating = stream_rating(avg, line, cap, p2p, sd, unc, knownTV && incompatible);
-    if (!knownTV && f->rating == STREAM_GOOD) f->rating = STREAM_MAY_STUTTER;
+    int uncertain = !knownTV || !r || cam || mute ||
+                    !(hevc || avc || has_word(l, "av1") || has_word(l, "vp9"));
+    f->rating = stream_rating(avg, line, p2p, sd, unc, hi10 || (knownTV && incompatible), uncertain);
   }
   char rb[16]; snprintf(rb, sizeof rb, "%dp", maxr >= 2160 ? 2160 : maxr);
   if (cam) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("Camera recording")); }
-  else if (hi10 || dv5) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("The video format isn\xe2\x80\x99t supported by this TV")); }
-  else if (r > maxr) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T1("Above your TV\xe2\x80\x99s {r}", "r", rb)); }
-  else if (has_word(l, "av1") && !c->av1) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("This TV can\xe2\x80\x99t play AV1 video")); }
+  else if (hi10 || (knownTV && dv5)) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("The video format isn\xe2\x80\x99t supported by this TV")); }
+  else if (knownTV && r > maxr) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T1("Above your TV\xe2\x80\x99s {r}", "r", rb)); }
+  else if (knownTV && has_word(l, "av1") && !c->av1) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("This TV can\xe2\x80\x99t play AV1 video")); }
   else if (hevc && ten && best_fmt_avoided(FMT_HEVC10)) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("This TV can\xe2\x80\x99t play HEVC 10-bit video")); }
   else if (unc) snprintf(f->warn, sizeof f->warn, "%s", T("Not cached yet: slow to start"));
   else if (p2p && sd >= 0 && sd < 8) snprintf(f->warn, sizeof f->warn, "%s", T("Few seeds: slow to start")); /* (how many is in its meta; a number here would need each language's plural forms) */
-  else if (mute) snprintf(f->warn, sizeof f->warn, "%s", dts ? T("DTS sound: this TV can\xe2\x80\x99t play it") : T("This TV can\xe2\x80\x99t play this video\xe2\x80\x99s sound (DTS or TrueHD)"));
-  else if (need > 0 && cap > 0 && need > cap) snprintf(f->warn, sizeof f->warn, "%s", T("Too heavy for your internet speed"));
+  else if (knownTV && mute) snprintf(f->warn, sizeof f->warn, "%s", dts ? T("DTS sound: this TV can\xe2\x80\x99t play it") : T("This TV can\xe2\x80\x99t play this video\xe2\x80\x99s sound (DTS or TrueHD)"));
+  else if (need > 0 && line > 0 && need > line) snprintf(f->warn, sizeof f->warn, "%s", T("Too heavy for your internet speed"));
 }
 /* The TV's own resolution first (never above it), lower pictures only after it, and only among streams the line
    carries without buffering: a file's average bitrate (its size over the running time) plus headroom must fit the
@@ -415,6 +423,17 @@ const Stream *best_pick(const Stream *const *list, int n, double durMin, const T
     /* then a direct (debrid) file: always taken over a torrent, whatever their scores (it starts at once, never waits on a swarm) */
     int direct = 0; for (int i = 0; i < m; i++) if (!rs[i].s->p2p) direct = 1;
     if (direct) { int w = 0; for (int i = 0; i < m; i++) if (!rs[i].s->p2p) { rs[w] = rs[i]; tk[w] = tk[i]; w++; } m = w; } }
+  /* A guessed bitrate must not displace a known sustainable file. */
+  if (smart && mbps > 0) {
+    int fit = 0;
+    for (int i = 0; i < m; i++)
+      if (rs[i].knownSize && rs[i].need * (rs[i].s->p2p ? 1.6 : margin) <= rs[i].cap) fit = 1;
+    if (fit) {
+      int w = 0;
+      for (int i = 0; i < m; i++) if (rs[i].knownSize) { rs[w] = rs[i]; tk[w++] = tk[i]; }
+      m = w;
+    }
+  }
   const BestRate *best = NULL;
   /* Smart reserves 35% for peaks and compares lower tiers if necessary.
      Explicit Maximum keeps the highest direct resolution even on a slower link. */
@@ -473,18 +492,28 @@ int best_clean_source(void) { const char *e = getenv("SB_CLEAN_SOURCE"); return 
 int best_on(void) { return !strcmp(store_get("autoBest", "false"), "true"); }
 int best_max_quality(void) { return strcmp(store_get("maxQuality", "smart"), "balanced") != 0; }
 int best_clean_source(void) { return 1; }
-int best_dur(const cJSON *meta, const char *type) {
+int best_runtime(const cJSON *meta) {
   const cJSON *rt = meta ? cJSON_GetObjectItemCaseSensitive(meta, "runtime") : NULL; char b[64] = "";
   if (cJSON_IsString(rt) && rt->valuestring) snprintf(b, sizeof b, "%s", rt->valuestring); else if (cJSON_IsNumber(rt)) snprintf(b, sizeof b, "%g", rt->valuedouble);
-  int d = sb_runtime_min(b); if (d) return d;
+  int d = sb_runtime_min(b);
+  if (!d) {
+    char *end = NULL; double minutes = strtod(b, &end);
+    if (end != b && !*end && minutes >= 1 && minutes <= 1440) d = (int)round(minutes);
+  }
+  return d > 0 && d <= 1440 ? d : 0;
+}
+int best_dur(const cJSON *meta, const char *type) {
+  int d = best_runtime(meta); if (d) return d;
   { const char *id = js_str(meta, "id", ""); int anime = !strncmp(id, "kitsu:", 6) || !strncmp(id, "mal:", 4) || !strncmp(id, "anilist:", 8); const cJSON *g; cJSON_ArrayForEach(g, js_arr(meta, "genres")) if (cJSON_IsString(g) && (!strcasecmp(g->valuestring, "anime") || !strcasecmp(g->valuestring, "animation"))) anime = anime || (type && !strcmp(type, "series"));
     if (anime) return type && !strcmp(type, "series") ? 24 : 100; } /* (an anime episode: 24 min, not 45: its bitrate was taken for half what it is) */
   return type && !strcmp(type, "series") ? 45 : 110;
 }
 
 /* ---- worker results, handed to the main thread ------------------------------------------------------ */
+static unsigned revision;
+unsigned best_revision(void) { return revision; }
 static pthread_mutex_t mailMu = PTHREAD_MUTEX_INITIALIZER;
-static struct { int capsReady, capsSure, dtsCfg, speedReady, speedOk; TvCaps caps; double mbps; } mail;
+static struct { int capsReady, capsSure, dtsCfg, speedReady, speedOk, probeReady; double probe; TvCaps caps; double mbps; } mail;
 
 /* ---- what the TV can show and decode ---------------------------------------------------------------- */
 static TvCaps caps; static int capsKnown = -1, capsAsking;
@@ -492,7 +521,7 @@ typedef struct { void (*cb)(const TvCaps *, void *); void *ud; } CapsWait;
 static CapsWait capsWaits[8]; static int nCapsWaits;
 const TvCaps *best_caps(void) {
   if (capsKnown < 0) { const cJSON *n = store_node("tvCaps2"); capsKnown = 0;
-    if (cJSON_IsObject(n) && cJSON_GetObjectItemCaseSensitive(n, "maxRes")) { caps.maxRes = (int)js_num(n, "maxRes", 1080); caps.hdr = js_bool(n, "hdr", 0); caps.dv = js_bool(n, "dv", 0); caps.av1 = js_bool(n, "av1", 0); caps.truehd = js_bool(n, "truehd", 0); capsKnown = 1;
+    if (cJSON_IsObject(n) && cJSON_GetObjectItemCaseSensitive(n, "maxRes")) { panelVerified = 1; caps.maxRes = (int)js_num(n, "maxRes", 1080); caps.hdr = js_bool(n, "hdr", 0); caps.dv = js_bool(n, "dv", 0); caps.av1 = js_bool(n, "av1", 0); caps.truehd = js_bool(n, "truehd", 0); capsKnown = 1;
       caps.dts = best_learned("dts") == 1 || (best_learned("dts") < 0 && js_bool(n, "dtsCfg", 0));
       /* what playback taught: a format this TV refused twice counts as one it can't play (never lock 4K down in maxQuality mode) */
       if (best_fmt_avoided(FMT_AV1)) caps.av1 = 0; if (best_fmt_avoided(FMT_DV)) caps.dv = 0; if (best_fmt_avoided(FMT_HDR)) caps.hdr = 0;
@@ -524,7 +553,7 @@ void best_learn(const char *what, int yes) {
   if (best_learned(what) == !!yes) return;
   const cJSON *o = store_node("tvCaps2"); cJSON *n = cJSON_IsObject(o) ? cJSON_Duplicate(o, 1) : cJSON_CreateObject(); if (!n) return;
   cJSON_DeleteItemFromObjectCaseSensitive(n, learned_key(what)); cJSON_AddBoolToObject(n, learned_key(what), yes != 0); store_set_node("tvCaps2", n);
-  if (!strcmp(what, "dts") && capsKnown > 0) caps.dts = yes != 0;
+  if (!strcmp(what, "dts") && capsKnown > 0) { caps.dts = yes != 0; revision++; }
   fprintf(stderr, "[best] learned: %s %s\n", what, yes ? "yes" : "no"); best_ctx();
 }
 /* the TV for the reports ("[ctx] tv ..."): what it can play as probed (maxRes, HDR, Dolby Vision, AV1, TrueHD) and what
@@ -558,12 +587,12 @@ static int webos_major(void);
 int best_tv_lacks_dts(void) { if (webos_major() < 10 || plat_tv_year() < 2025) return 0; const cJSON *n = store_node("tvCaps2"); return !js_bool(n, "dtsCfg", 0); }
 static int webos_major(void) { const char *d = plat_device_name(), *p = d ? strstr(d, "webOS ") : NULL; return p ? atoi(p + 6) : 0; }
 static void *caps_worker(void *arg) {
-  (void)arg; TvCaps c = FALLBACK;
+  TvCaps c = FALLBACK;
   char *r = plat_luna_call("luna://com.webos.service.tv.systemproperty/getSystemInfo", "{\"keys\":[\"UHD\"]}", 3000);
   cJSON *j = r ? cJSON_Parse(r) : NULL; free(r); const cJSON *u = cJSON_GetObjectItemCaseSensitive(j, "UHD");
   if (cJSON_IsTrue(u) || (cJSON_IsString(u) && !strcmp(u->valuestring, "true"))) c.maxRes = 2160;
-  int sure = u != NULL; cJSON_Delete(j);
-  if (!sure) { int lines = plat_panel_lines(); if (lines >= 2160) c.maxRes = 2160; /* the service refused or kept quiet: the panel as SDL sees it */
+  int sure = cJSON_IsBool(u) || (cJSON_IsString(u) && (!strcmp(u->valuestring, "true") || !strcmp(u->valuestring, "false"))); cJSON_Delete(j);
+  if (!sure) { int lines = plat_panel_lines(); if (lines >= 2160) { c.maxRes = 2160; sure = 1; } /* the service refused or kept quiet: the panel as SDL sees it */
     fprintf(stderr, "[best] no answer on the panel from the TV: %d lines from SDL; asked again next start\n", lines); }
   r = plat_luna_call("luna://com.webos.service.config/getConfigs", "{\"configNames\":[\"tv.model.supportHDR\",\"tv.model.supportDolbyVisionHDR\"]}", 3000);
   j = r ? cJSON_Parse(r) : NULL; free(r); const cJSON *k = cJSON_GetObjectItemCaseSensitive(j, "configs");
@@ -595,9 +624,9 @@ static void *caps_worker(void *arg) {
   if (cJSON_IsObject(k)) { const cJSON *e; cJSON_ArrayForEach(e, k) { if (!e->string || !cJSON_IsBool(e)) continue; /* tv.model.supportDTS and the like, on firmware that has one */
       char lk[96]; size_t q = 0; for (; e->string[q] && q + 1 < sizeof lk; q++) lk[q] = (char)(e->string[q] >= 'A' && e->string[q] <= 'Z' ? e->string[q] + 32 : e->string[q]); lk[q] = 0;
       if (strstr(lk, "dts") && !strstr(lk, "pass") && !strstr(lk, "spdif")) { dtsCfg = cJSON_IsTrue(e); fprintf(stderr, "[best] the TV's config: %s %s\n", e->string, dtsCfg ? "true" : "false"); }
-      if ((strstr(lk, "uhd") || strstr(lk, "4k") || strstr(lk, "2160")) && cJSON_IsTrue(e)) c.maxRes = 2160; } }
+      if ((strstr(lk, "uhd") || strstr(lk, "4k") || strstr(lk, "2160")) && cJSON_IsTrue(e)) { c.maxRes = 2160; sure = 1; } } }
   cJSON_Delete(j);
-  if (!sure && c.maxRes < 2160 && (c.dv || best_max_quality())) { c.maxRes = 2160; fprintf(stderr, "[best] panel UHD unconfirmed by Luna/SDL: keeping 2160p for max quality\n"); }
+  if (!sure && c.maxRes < 2160 && (c.dv || arg)) { c.maxRes = 2160; fprintf(stderr, "[best] panel UHD unconfirmed by Luna/SDL: keeping 2160p for max quality\n"); }
   c.dts = dtsCfg == 1; /* what playback learned is applied on the main thread (caps_landed) */
   const char *ov = getenv("SB_TVCAPS"); /* testing: SB_TVCAPS="maxRes=2160,hdr=1,dv=1,av1=0,dts=1,truehd=0" */
   if (ov) { int x; const char *p;
@@ -612,9 +641,16 @@ void best_caps_probe(void (*cb)(const TvCaps *c, void *ud), void *ud) {
   if (cb && nCapsWaits < 8) { capsWaits[nCapsWaits].cb = cb; capsWaits[nCapsWaits].ud = ud; nCapsWaits++; }
   if (capsAsking) return;
   (void)plat_tv_year(); /* (#43: the model asked now, on this thread, so its year is known before the first film) */
-  capsAsking = 1; pthread_t t; if (pthread_create(&t, NULL, caps_worker, NULL)) { capsAsking = 0; caps_worker(NULL); return; } pthread_detach(t);
+  capsAsking = 1; pthread_t t;
+  void *allowUhd = best_max_quality() ? &capsAsking : NULL;
+  if (pthread_create(&t, NULL, caps_worker, allowUhd)) {
+    pthread_mutex_lock(&mailMu); mail.caps = FALLBACK; mail.capsSure = 0; mail.dtsCfg = -1; mail.capsReady = 1; pthread_mutex_unlock(&mailMu);
+    return;
+  }
+  pthread_detach(t);
 }
 static void caps_landed(const TvCaps *c, int sure, int dtsCfg) {
+  revision++; panelVerified = sure;
   caps = *c; capsKnown = 1; capsAsking = 0;
   { char snd[300], pic[300]; best_tv_configs(snd, sizeof snd, pic, sizeof pic); if (strcmp(snd, "?")) store_set("tvCfgSound", snd); if (strcmp(pic, "?")) store_set("tvCfgPic", pic); } /* (the reports' sink and picture lines, the next starts too) */
   if (best_learned("dts") >= 0) caps.dts = best_learned("dts"); /* learned while the worker asked */
@@ -641,8 +677,8 @@ static void caps_landed(const TvCaps *c, int sure, int dtsCfg) {
 #define SPEED_WORKERS 6
 #define WARM_MS 1000
 #define END_MS 7000
-static struct { volatile int stop; Uint32 t0; long long bytes; pthread_mutex_t mu; volatile int piece, refused; } SP = { 0, 0, 0, PTHREAD_MUTEX_INITIALIZER, SPEED_PIECE, 0 };
-static int speedBusy; static double speedAt; static void (*speedCb)(int, double, void *); static void *speedUd; static volatile int speedDropped;
+static struct { _Atomic int stop; Uint32 t0; long long bytes; pthread_mutex_t mu; _Atomic int piece, refused; } SP = { 0, 0, 0, PTHREAD_MUTEX_INITIALIZER, SPEED_PIECE, 0 };
+static int speedBusy; static double speedAt; static void (*speedCb)(int, double, void *); static void *speedUd; static _Atomic int speedDropped;
 typedef struct { long long got; } SpeedRun; /* one piece's bytes, taken back if it did not answer 2xx */
 static int speed_sink(const unsigned char *p, size_t n, void *ud) {
   (void)p; Uint32 el = SDL_GetTicks() - SP.t0;
@@ -655,8 +691,8 @@ static void *speed_one(void *arg) {
   for (;;) { Uint32 el = SDL_GetTicks() - SP.t0; if (SP.stop || el >= END_MS) break;
     char url[96]; snprintf(url, sizeof url, SPEED_BASE "%d", SP.piece); SpeedRun r = { 0 };
     int st = net_stream_sync(url, (int)(END_MS - el) + 300, speed_sink, &r);
-    if (st >= 300) { pthread_mutex_lock(&SP.mu); SP.bytes -= r.got; pthread_mutex_unlock(&SP.mu); } /* an answer that is not a 2xx: its bytes (an error page) taken back (stopped at the end or cut off: real bytes, kept) */
-    if (st >= 400) { if (SP.piece > 1000000) SP.piece /= 2; SP.refused = st; if (++refused >= 4) break; SDL_Delay(150); } /* refused: a smaller piece */
+    if (st == 0 || st >= 300) { pthread_mutex_lock(&SP.mu); SP.bytes -= r.got; pthread_mutex_unlock(&SP.mu); } /* an answer that is not a 2xx: its bytes (an error page) taken back (stopped at the end or cut off: real bytes, kept) */
+    if (st >= 400) { pthread_mutex_lock(&SP.mu); if (SP.piece > 1000000) SP.piece /= 2; pthread_mutex_unlock(&SP.mu); SP.refused = st; if (++refused >= 4) break; SDL_Delay(150); } /* refused: a smaller piece */
     el = SDL_GetTicks() - SP.t0; if (st == 0 || st == -1 || SP.stop || el >= END_MS - 300) break; } /* a piece done early: the next */
   return NULL;
 }
@@ -675,11 +711,54 @@ static void *speed_boss(void *arg) {
 double best_speed_live(void) { /* the speed so far, once the first second has passed */
   if (!speedBusy) return 0; Uint32 el = SDL_GetTicks() - SP.t0; if (el < WARM_MS + 400) return 0; if (el > END_MS) el = END_MS;
   pthread_mutex_lock(&SP.mu); long long by = SP.bytes; pthread_mutex_unlock(&SP.mu); return by * 8.0 / ((el - WARM_MS) / 1000.0) / 1e6; }
-double best_net_mbps(void) { return atof(store_get("netMbps", "0")); }
+static int probing, probeStop;
+static double now_ms(void) { return (double)time(NULL) * 1000; }
+double best_net_mbps(void) {
+  double rate = atof(store_get("netMbps", "0"));
+  return probe_fresh(rate, atof(store_get("netAt", "0")), now_ms()) ? rate : 0;
+}
+static void remember_speed(double rate) {
+  char b[32]; snprintf(b, sizeof b, "%.1f", rate);
+  store_set("netMbps", b);
+  snprintf(b, sizeof b, "%.0f", now_ms()); store_set("netAt", b);
+  revision++;
+}
+static int probe_sink(const unsigned char *data, size_t n, void *ctx) {
+  LinkProbe *p = ctx;
+  if (__atomic_load_n(&probeStop, __ATOMIC_RELAXED) || n > PROBE_SIZE - p->bytes) return 0;
+  if (data && n) probe_chunk(p, (unsigned)n, SDL_GetTicks());
+  return 1;
+}
+static void *probe_worker(void *arg) {
+  (void)arg;
+  plat_thread_background(5);
+  LinkProbe p = {0};
+  char url[100]; snprintf(url, sizeof url, SPEED_BASE "%u", PROBE_SIZE);
+  int status = net_stream_sync(url, 10000, probe_sink, &p);
+  pthread_mutex_lock(&mailMu);
+  mail.probe = probe_result(&p, status); mail.probeReady = 1;
+  pthread_mutex_unlock(&mailMu);
+  return NULL;
+}
+void best_playback_start(void) {
+  if (probing) __atomic_store_n(&probeStop, 1, __ATOMIC_RELAXED);
+}
+void best_startup(void) {
+#ifdef SB_WEBOS
+  best_caps_probe(NULL, NULL);
+  if (best_net_mbps() || speedBusy || probing) return;
+  double now = now_ms(), last = atof(store_get("netAttempt", "0"));
+  if (last > 0 && last <= now && now - last < 3600000.) return;
+  pthread_t t;
+  __atomic_store_n(&probeStop, 0, __ATOMIC_RELAXED);
+  if (!pthread_create(&t, NULL, probe_worker, NULL)) { probing = 1; pthread_detach(t); }
+#endif
+}
 int best_speed_busy(void) { return speedBusy; }
 double best_speed_since(void) { return speedBusy ? app_now() - speedAt : -1; }
 void best_speed_run(void (*cb)(int, double, void *), void *ud) {
   if (speedBusy) return;
+  best_playback_start();
   speedBusy = 1; speedAt = app_now(); speedCb = cb; speedUd = ud; speedDropped = 0;
   SP.stop = 0; SP.bytes = 0; SP.piece = SPEED_PIECE; SP.refused = 0; SP.t0 = SDL_GetTicks();
   pthread_t t; if (pthread_create(&t, NULL, speed_boss, NULL)) { speedBusy = 0; if (cb) cb(0, 0, ud); return; } pthread_detach(t);
@@ -687,8 +766,7 @@ void best_speed_run(void (*cb)(int, double, void *), void *ud) {
 void best_speed_cancel(void) { if (!speedBusy) return; speedDropped = 1; SP.stop = 1; }
 static void speed_landed(int ok, double mbps) {
   speedBusy = 0; if (speedDropped) return;
-  if (ok) { char b[32]; snprintf(b, sizeof b, "%.1f", mbps); size_t n = strlen(b); if (n > 2 && !strcmp(b + n - 2, ".0")) b[n - 2] = 0; store_set("netMbps", b);
-    snprintf(b, sizeof b, "%.0f", (double)time(NULL) * 1000); store_set("netAt", b); }
+  if (ok) remember_speed(mbps);
   if (speedCb) speedCb(ok, mbps, speedUd);
 }
 
@@ -714,9 +792,9 @@ static void decide(int force) {
   if (!F.on || F.fin) return;
   double el = app_now() - F.t0;
   /* Addon lookup and TV probing run together. Allow a bounded cold probe. */
-  if (!best_caps() && el < 3) return;
+  if ((!best_caps() || probing) && el < 3) return;
   int early = !F.done && !force && el < 10;
-  if (early && (!F.quick || el < 1.25 || F.n == F.evaluated)) return;
+  if (early && (!F.quick || el < (save_data() ? 2.5 : 1.25) || F.n == F.evaluated)) return;
   F.evaluated = F.n;
   const Stream **l = F.n ? malloc(F.n * sizeof *l) : NULL;
   if (F.n && !l) {
@@ -729,13 +807,14 @@ static void decide(int force) {
   int nl = 0; for (int i = 0; i < F.n; i++) if (!was_skipped(&F.all[i])) l[nl++] = &F.all[i]; /* never one that just failed */
   BestRate r; const Stream *b = best_pick(l, nl, F.dur, NULL, -1, &r); free(l);
   if (early) {
-    if (!b || b->p2p || r.nodec || r.mute) return;
+    if (!b || b->p2p || r.nodec || r.mute || ((smart_quality() || save_data()) && !r.knownSize)) return;
     const TvCaps *capsNow = best_caps();
     if (!capsNow || !capsNow->maxRes) return;
     char label[2048];
     best_stream_info(b, label, sizeof label);
     if (res_n(best_res_of(label)) != capsNow->maxRes) return;
-    if (best_net_mbps() > 0 && r.need * direct_margin() > r.cap) return;
+    if ((save_data() || smart_quality() || best_net_mbps() > 0) && r.need * direct_margin() > r.cap) return;
+    if (save_data() && r.need > (capsNow->maxRes >= 2160 ? 24 : 10)) return;
   }
   if (!b) { if (!F.done && !force && el < 30) return; F.fin = 1; BestDoneCb cb = F.cb; void *ud = F.ud; fprintf(stderr, "[best] nothing suits this TV (%d streams)\n", F.n); flow_end(); if (cb) cb(NULL, NULL, ud); return; }
   fprintf(stderr, "[best] selected in %.2f s (%d sources, %d pending)\n", el, F.n, F.wait);
@@ -770,7 +849,7 @@ unsigned best_choose(const char *type, const char *vid, int durMin, BestStatusCb
   F.tok = ++tokN; F.on = 1; F.wait = -1; F.t0 = app_now(); F.dur = durMin > 0 ? durMin : 100; F.status = status; F.cb = done; F.ud = ud;
   snprintf(F.type, sizeof F.type, "%s", type); snprintf(F.vid, sizeof F.vid, "%s", vid);
   unsigned tok = F.tok; say();
-  F.quick = !save_data() && strcmp(store_get("sourceStart", "quick"), "full") != 0;
+  F.quick = strcmp(store_get("sourceStart", "quick"), "full") != 0;
   best_caps_probe(on_caps, (void *)(uintptr_t)tok);
   sb_streams_ex(F.type, F.vid, on_part, on_done, on_ans, (void *)(uintptr_t)tok);
   return F.on && F.tok == tok ? tok : 0;
@@ -781,6 +860,18 @@ void best_tick(void) {
   static unsigned frame; if (frame == app_frame() && frame) return; frame = app_frame(); /* safe to call from more than one place */
   int cr = 0, csure = 0, ccfg = -1, sr = 0, sok = 0; TvCaps c; double mb = 0;
   pthread_mutex_lock(&mailMu); if (mail.capsReady) { cr = 1; c = mail.caps; csure = mail.capsSure; ccfg = mail.dtsCfg; mail.capsReady = 0; } if (mail.speedReady) { sr = 1; sok = mail.speedOk; mb = mail.mbps; mail.speedReady = 0; } pthread_mutex_unlock(&mailMu);
+  if (probing) {
+    pthread_mutex_lock(&mailMu);
+    int ready = mail.probeReady; double rate = mail.probe; mail.probeReady = 0;
+    pthread_mutex_unlock(&mailMu);
+    if (ready) {
+      probing = 0;
+      if (!__atomic_load_n(&probeStop, __ATOMIC_RELAXED)) {
+        if (rate > 0) remember_speed(rate);
+        else { char b[32]; snprintf(b, sizeof b, "%.0f", now_ms()); store_set("netAttempt", b); }
+      }
+    }
+  }
   if (cr) caps_landed(&c, csure, ccfg);
   if (sr) speed_landed(sok, mb);
   if (F.on) { double el = app_now() - F.t0;
@@ -812,7 +903,7 @@ int best_fmt_blame(const char *label) { int f = best_fmt_of(label);
 #ifndef SB_BEST_PURE
 static int fmt_count(int b) { return (int)js_num(store_node("tvCaps2"), FMT_KEY[b], 0); }
 static void fmt_set(int b, int v) { const cJSON *o = store_node("tvCaps2"); cJSON *n = cJSON_IsObject(o) ? cJSON_Duplicate(o, 1) : cJSON_CreateObject(); if (!n) return;
-  cJSON_DeleteItemFromObjectCaseSensitive(n, FMT_KEY[b]); if (v > 0) cJSON_AddNumberToObject(n, FMT_KEY[b], v); store_set_node("tvCaps2", n); capsKnown = -1; } /* (the caps read again with it) */
+  cJSON_DeleteItemFromObjectCaseSensitive(n, FMT_KEY[b]); if (v > 0) cJSON_AddNumberToObject(n, FMT_KEY[b], v); store_set_node("tvCaps2", n); capsKnown = -1; revision++; } /* (the caps read again with it) */
 int best_fmt_avoided(int fmt) { int b = fmt_bit(fmt); return b >= 0 && fmt_count(b) >= 2; }
 void best_fmt_refused(int fmt) { int b = fmt_bit(fmt); if (b < 0) return; int v = fmt_count(b) + 1; fmt_set(b, v);
   fprintf(stderr, "[best] the TV refused %s (%d time%s)%s\n", best_fmt_word(fmt), v, v == 1 ? "" : "s", v == 2 ? ": avoided from now on" : ""); }

@@ -20,7 +20,7 @@ static const double SCALES[7] = { 1, 25 / 23.976, 23.976 / 25, 24 / 23.976, 23.9
 typedef struct { double s, e; uint32_t *w; int nw, n; } WLine; /* w: its distinct words (hashed, sorted); n: all of them */
 typedef struct { SyncRef r; float score; } RefCand;
 struct SubSync {
-  pthread_mutex_t mu; int refs; volatile int cancel, stage; int done; SyncResult res;
+  pthread_mutex_t mu; int refs; _Atomic int cancel, stage; int done; SyncResult res;
   double center, behind, ahead, range; WLine *x, *r; int nx, nr, total; /* bounded copies: times and hashed words */
   SubQuery q; char cur[SB_SUB_URL], curLang[24]; RefCand *c; int nc, ccap; /* another subtitle as the reference: what to look for */
 };
@@ -211,7 +211,14 @@ static void load_x(SubSync *j, const Cue *X, int nx) {
   qsort(j->x, j->nx, sizeof *j->x, cmp_wl);
   j->total = nx; /* (few of them near the playhead: the matchers say they are unsure) */
 }
-static void start(SubSync *j, void *(*fn)(void *)) { pthread_t t; if (pthread_create(&t, NULL, fn, j)) fn(j); else pthread_detach(t); }
+static void start(SubSync *j, void *(*fn)(void *)) {
+  pthread_t t;
+  if (pthread_create(&t, NULL, fn, j)) {
+    /* No synchronous network or matching work on the playback thread. */
+    SyncResult unavailable = { SYNC_UNSURE, 0, 1, 0, 0 };
+    finish(j, unavailable);
+  } else pthread_detach(t);
+}
 SubSync *subsync_start(const Cue *X, int nx, const SyncLine *R, int nr, double center) {
   SubSync *j = job_new(center, SYNC_BEHIND_S, SYNC_AHEAD_S, nx, nr); if (!j) return NULL;
   load_x(j, X, nx); char tmp[TXT_MAX + 1];
@@ -246,57 +253,22 @@ static void cand_add(SubSync *j, const SyncRef *r) {
   if (j->nc == j->ccap) { int c = j->ccap ? j->ccap * 2 : 64; if (c > 256) return; /* (bounded: the first 256 listed) */ RefCand *n = realloc(j->c, c * sizeof *n); if (!n) return; j->c = n; j->ccap = c; }
   memset(&j->c[j->nc], 0, sizeof j->c[0]); j->c[j->nc++].r = *r;
 }
-/* the file's name in words: lower case, letters and digits; the usual containers and languages left out */
-static int name_words(const char *s, char w[][24], int max) {
-  static const char *skip[] = { "mkv", "mp4", "avi", "srt", "sub", "ass", "ssa", "vtt", "www", "com", "org", "eng", "english", "en", "the", "and", NULL };
-  int n = 0; char cur[24]; int l = 0;
-  for (const char *p = s;; p++) { unsigned char c = (unsigned char)*p; int al = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-    if (al) { if (l < 23) cur[l++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c); continue; }
-    if (l >= 2 || (l == 1 && cur[0] >= '0' && cur[0] <= '9')) { cur[l] = 0; int sk = 0; for (int k = 0; skip[k]; k++) if (!strcmp(skip[k], cur)) sk = 1;
-      for (int k = 0; k < n && !sk; k++) if (!strcmp(w[k], cur)) sk = 1;
-      if (!sk && n < max) snprintf(w[n++], 24, "%s", cur); }
-    l = 0; if (!c) break; }
-  return n;
-}
-static int ep_tag(char w[][24], int n, int *se, int *ep) { for (int i = 0; i < n; i++) if (sscanf(w[i], "s%de%d", se, ep) == 2) return 1; return 0; }
-static int has_cd(char w[][24], int n) { for (int i = 0; i < n; i++) if ((w[i][0] == 'c' && w[i][1] == 'd' && w[i][2] >= '1' && w[i][2] <= '9' && !w[i][3])) return 1; return 0; }
-/* how well a subtitle's file name matches the stream's: the share of the stream's words it has, its release group
-   counting extra; another episode or one disc of several: no match */
-static float name_score(const char *file, const char *rel) {
-  if (!file[0] || !rel[0]) return 0;
-  char a[48][24], b[48][24]; int na = name_words(file, a, 48), nb = name_words(rel, b, 48); if (!na || !nb) return 0;
-  int s1, e1, s2, e2; if (ep_tag(a, na, &s1, &e1) && ep_tag(b, nb, &s2, &e2) && (s1 != s2 || e1 != e2)) return 0;
-  if (has_cd(b, nb) && !has_cd(a, na)) return 0;
-  int common = 0; for (int i = 0; i < na; i++) for (int k = 0; k < nb; k++) if (!strcmp(a[i], b[k])) { common++; break; }
-  const char *dash = strrchr(file, '-'); float bonus = 0;
-  if (dash) { char g[2][24]; if (name_words(dash + 1, g, 2) >= 1) for (int k = 0; k < nb; k++) if (!strcmp(g[0], b[k])) bonus = .25f; }
-  float sc = (float)common / na + bonus; return sc > 1 ? 1 : sc;
-}
+#include "core/sub_rank.h"
 static int cmp_cand(const void *a, const void *b) { float x = ((const RefCand *)a)->score, y = ((const RefCand *)b)->score; return x < y ? 1 : x > y ? -1 : 0; }
-/* the kind of release a name says: 1 Blu-ray, 2 web, 3 DVD, 4 a recording in the cinema (CAM, TS, screener), 0 unknown */
-static int rel_kind(const char *name) {
-  char w[48][24]; int n = name_words(name, w, 48), k = 0;
-  for (int i = 0; i < n; i++) { const char *x = w[i];
-    if (!strcmp(x, "cam") || !strcmp(x, "hdcam") || !strcmp(x, "camrip") || !strcmp(x, "ts") || !strcmp(x, "hdts") || !strcmp(x, "telesync") || !strcmp(x, "tc") || !strcmp(x, "telecine") || !strcmp(x, "scr") || !strcmp(x, "dvdscr") || !strcmp(x, "screener") || !strcmp(x, "r5")) return 4;
-    if (!k && (!strcmp(x, "bluray") || !strcmp(x, "bdrip") || !strcmp(x, "brrip") || !strcmp(x, "bdremux") || !strcmp(x, "remux") || !strcmp(x, "bd") || !strcmp(x, "uhd"))) k = 1;
-    if (!k && (!strcmp(x, "web") || !strcmp(x, "webrip") || !strcmp(x, "webdl") || !strcmp(x, "amzn") || !strcmp(x, "nf") || !strcmp(x, "dsnp") || !strcmp(x, "hmax") || !strcmp(x, "atvp"))) k = 2;
-    if (!k && (!strcmp(x, "dvdrip") || !strcmp(x, "dvd") || !strcmp(x, "dvd5") || !strcmp(x, "dvd9"))) k = 3; }
-  return k;
-}
 /* best first: found by the hash, carried by the stream, a close file name; then any other subtitle of this video (a
    few of them agreeing is as good), the same kind of release as the stream's first, the language of the subtitle being
    synced a little before others (the same words can vote), a release several languages were made for before a lone
    one. Cinema recordings and single discs of a split film never, unless the stream is one */
 static void rank(SubSync *j) {
   int vk = rel_kind(j->q.filename); char vw[48][24]; int nv = name_words(j->q.filename, vw, 48), vcd = has_cd(vw, nv);
-  for (int i = 0; i < j->nc; i++) { RefCand *c = &j->c[i]; float ns = name_score(j->q.filename, c->r.rel); int rk = rel_kind(c->r.rel);
+  for (int i = 0; i < j->nc; i++) { RefCand *c = &j->c[i]; float ns = release_score(j->q.filename, c->r.rel); int rk = rel_kind(c->r.rel);
     char w[48][24]; int nw = name_words(c->r.rel, w, 48);
-    if ((rk == 4 && vk != 4) || (has_cd(w, nw) && !vcd)) { c->score = -1; continue; }
+    if (ns < 0 || (rk == 4 && vk != 4) || (has_cd(w, nw) && !vcd)) { c->score = -1; continue; }
     int sib = 0; for (int k = 0; k < j->nc; k++) if (k != i && c->r.rel[0] && name_score(c->r.rel, j->c[k].r.rel) >= .8f) sib++;
     c->score = c->r.hm ? 5 + ns : c->r.own ? 4 + ns : ns >= .5f ? 3 + ns : 1 + .6f * ns + (vk && rk == vk ? .3f : 0) + (sib ? .1f : 0);
     if (j->curLang[0] && !strcmp(c->r.lang, j->curLang)) c->score += .2f;
     if (j->q.fps > 0 && c->r.fps > 0) c->score += fabs(c->r.fps / j->q.fps - 1) < .002 ? .4f : -.1f; } /* timed for the picture's frame rate: first */
-  qsort(j->c, j->nc, sizeof *j->c, cmp_cand);
+  if (j->nc > 1) qsort(j->c, j->nc, sizeof *j->c, cmp_cand);
 }
 /* OpenSubtitles asked with the file's hash: the entries it found by the hash */
 static void by_hash(SubSync *j) {
@@ -332,7 +304,9 @@ static void *ref_main(void *arg) {
   SubSync *j = arg; SyncResult r = { SYNC_NOREF, 0, 1, 0, 0 }; SubQuery *q = &j->q;
   if (j->total < 10) { r.st = SYNC_NOSUB; finish(j, r); return NULL; }
   if (!q->hash[0] && q->hashable && !j->cancel) { double sz = q->size; char h[17]; if (subs_os_hash(q->url, &sz, h)) { snprintf(q->hash, sizeof q->hash, "%s", h); q->size = sz; } }
-  if (q->hash[0] && q->type[0] && q->vid[0] && !j->cancel) by_hash(j);
+  int haveMatch = 0;
+  for (int i = 0; i < j->nc; i++) if (j->c[i].r.hm) haveMatch = 1;
+  if (!haveMatch && q->hash[0] && q->type[0] && q->vid[0] && !j->cancel) by_hash(j);
   rank(j);
   { int use = 0; for (int i = 0; i < j->nc; i++) use += j->c[i].score >= 0; fprintf(stderr, "[sync] %d candidate reference(s), %d usable (cinema recordings and split discs left out)\n", j->nc, use); }
   RefAns ans[REF_TRIES]; int na = 0, tried = 0, fails = 0, done = 0; double prints[REF_TRIES][3]; int np = 0;
@@ -346,7 +320,7 @@ static void *ref_main(void *arg) {
       fprintf(stderr, "[sync] reference has the same times as this subtitle: skipped\n"); continue; }
     { double fp[3] = { n > 10 ? cs[10].s : 0, cs[n / 2].s, cs[n - 1].e }; int dup = 0; /* the same timing as a reference already asked (one release in two languages): not a second opinion */
       for (int q2 = 0; q2 < np && !dup; q2++) dup = fabs(prints[q2][0] - fp[0]) < .02 && fabs(prints[q2][1] - fp[1]) < .02 && fabs(prints[q2][2] - fp[2]) < .02;
-      if (dup) { subs_free(cs, n); fprintf(stderr, "[sync] reference timed like one already asked: skipped\n"); tried--; continue; }
+      if (dup) { subs_free(cs, n); fprintf(stderr, "[sync] reference timed like one already asked: skipped\n"); continue; }
       if (np < REF_TRIES) { memcpy(prints[np++], fp, sizeof fp); } }
     if (q->fps > 0 && c->r.fps > 0 && fabs(c->r.fps / q->fps - 1) >= .002) { double k = c->r.fps / q->fps; int std = 0; /* timed for another frame rate (a 25 fps release is the film played faster): brought to this picture's */
       for (int si = 1; si < 7; si++) if (fabs(k / SCALES[si] - 1) < .003) std = 1;
@@ -362,16 +336,16 @@ static void *ref_main(void *arg) {
     else { fprintf(stderr, "[sync] nothing clear against reference %d\n", tried); continue; }
     if (na < REF_TRIES) ans[na++] = a;
     fprintf(stderr, "[sync] reference %d says %+.2f s x%.4f (score %.2f, margin %.2f)%s\n", tried, a.d, a.f, a.r, a.m, a.ok ? "" : ", not clear alone");
-    if (a.ok && a.r >= .55 && a.m >= .15) { r.st = SYNC_OK; r.f = a.f; r.d = a.d; r.score = (float)a.r; done = 1; fprintf(stderr, "[sync] clear answer from reference %d\n", tried); break; }
+    if ((c->r.hm || c->r.own) && a.ok && a.r >= .55 && a.m >= .15) { r.st = SYNC_OK; r.f = a.f; r.d = a.d; r.score = (float)a.r; done = 1; fprintf(stderr, "[sync] clear answer from reference %d\n", tried); break; }
     for (int q2 = 0; q2 < na - 1 && !done; q2++) if (agree(j, &ans[q2], &a)) { const RefAns *w = ans[q2].r >= a.r ? &ans[q2] : &a;
-      /* two answers that are each unsure, from one release in two languages (same name, translated from the same timing), are
+      /* two answers from one release in two languages (same name, translated from the same timing), are
          one opinion, not two: they agree with each other whatever their offset from this file is (seen: +45 s on a film that needed none).
          The same name both ways: a short name inside a longer one is another release. From PharmaJava's #117 */
-      if (!ans[q2].ok && !a.ok && j->c[ans[q2].ci].r.rel[0] && c->r.rel[0] && name_score(j->c[ans[q2].ci].r.rel, c->r.rel) >= .8f && name_score(c->r.rel, j->c[ans[q2].ci].r.rel) >= .8f) {
-        fprintf(stderr, "[sync] references %d and %d agree, but both are unsure and from the same release: not a second opinion\n", q2 + 1, tried); continue; }
+      if (!c->r.hm && !c->r.own && j->c[ans[q2].ci].r.rel[0] && c->r.rel[0] && name_score(j->c[ans[q2].ci].r.rel, c->r.rel) >= .8f && name_score(c->r.rel, j->c[ans[q2].ci].r.rel) >= .8f) {
+        fprintf(stderr, "[sync] references %d and %d agree, but are from the same release: not a second opinion\n", q2 + 1, tried); continue; }
       r.st = SYNC_OK; r.f = w->f; r.d = w->d; r.score = (float)w->r; done = 1; fprintf(stderr, "[sync] references %d and %d agree: %+.2f s x%.4f\n", q2 + 1, tried, w->d, w->f); } }
   if (!done && !j->cancel) { int best = -1, clash = 0; /* the clear answers left: taken when they do not contradict each other */
-    for (int i = 0; i < na; i++) if (ans[i].ok && (best < 0 || ans[i].r > ans[best].r)) best = i;
+    for (int i = 0; i < na; i++) if (ans[i].ok && j->c[ans[i].ci].score >= 3 && (best < 0 || ans[i].r > ans[best].r)) best = i;
     for (int i = 0; i < na && best >= 0; i++) if (ans[i].ok && i != best && !agree(j, &ans[i], &ans[best])) clash = 1;
     if (best >= 0 && !clash) { r.st = SYNC_OK; r.f = ans[best].f; r.d = ans[best].d; r.score = (float)ans[best].r; fprintf(stderr, "[sync] one clear answer, none against it: %+.2f s x%.4f\n", r.d, r.f); }
     else if (clash) fprintf(stderr, "[sync] the references disagree\n"); }

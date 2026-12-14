@@ -1,5 +1,5 @@
 /* "Play the best stream automatically" (autoBest): what this TV can show and decode (asked once, kept as
-   tvCaps2), how fast the line is (measured once when the setting is switched on, kept as netMbps), one score
+   tvCaps2), how fast the line is (sampled at startup when stale, kept as netMbps), one score
    per stream read from its own text, and the wait for the addons before the pick. Results come back on the
    main thread from best_tick(). */
 #ifndef SB_BEST_H
@@ -32,6 +32,10 @@ void best_caps_probe(void (*cb)(const TvCaps *c, void *ud), void *ud);
 
 /* ---- the line ---- */
 void best_ctx(void);
+void best_startup(void);
+void best_playback_start(void);
+unsigned best_revision(void);
+int best_runtime(const cJSON *meta); /* 0 when missing, never an estimate */
 void best_tv_configs(char *snd, size_t sc, char *pic, size_t pc); /* the TV's model configs on sound and on picture, as it lists them ("?" none to say) */                    /* "[ctx] tv": the TV's abilities and lessons, for the reports (on a change) */
 double best_net_mbps(void);            /* the last measured speed, 0 = never measured */
 int  best_speed_busy(void);
@@ -66,7 +70,7 @@ void best_audio_of(const char *label, char *out, size_t cap);
    "12.1 GB  ·  484 seeds"), the release's name (the file's, else the title's line most like one; may be empty), and
    the one thing that matters most on this TV (warn, may be empty; out: it won't play here at all). c NULL = the kept
    caps; mbps < 0 = the measured speed; durMin <= 0 = a film's */
-typedef enum { STREAM_UNRATED, STREAM_GOOD, STREAM_MAY_STUTTER, STREAM_STUTTER } StreamRating;
+typedef enum { STREAM_UNRATED, STREAM_GOOD, STREAM_MAY_STUTTER, STREAM_STUTTER, STREAM_UNKNOWN, STREAM_UNSUPPORTED } StreamRating;
 typedef struct { char facts[128], meta[96], rel[256], warn[160]; int out; StreamRating rating; } BestFacts;
 void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, BestFacts *f);
 

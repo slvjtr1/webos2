@@ -295,7 +295,7 @@ static void build(void) {
   set_s(&lookB[3], "trailerPlace", "Where", "Behind Home fills the screen; In the poster grows the poster you rest on", TRP, 2, look_def("trailerPlace")); lookB[3].sub = 1;
   set_s(&playBase[4], "autoBest", "Play the best stream automatically", "", OO, 2, "false");
   set_s(&playBase[18], "sourceStart", "Source selection", "Quick start can play a suitable full-resolution direct stream while slower addons are still responding", START_MODE, 2, "quick");
-  set_s(&playBase[16], "maxQuality", "Stream quality", "Smart allows for bitrate peaks. Data saver prefers smaller direct files at the same resolution", MQ, 4, "smart");
+  set_s(&playBase[16], "maxQuality", "Stream quality", "Data saver prefers smaller files and uses a rolling memory buffer for direct playback", MQ, 4, "smart");
   set_s(&playBase[17], "sourceFilter", "Source filter", "Ranks automatic picks by detail, restoration or SDR. TV picture settings stay unchanged", FILTERS, 4, "natural");
   set_s(&playBase[19], "smartCache", "Smart cache", "Read ahead in memory for direct files and allow adaptive HLS quality", OO, 2, "true");
   set_s(&playBase[15], "playFromHome", "Play from Home", "OK on a poster starts it at once; hold OK for its page", OO, 2, "false"); playBase[15].sub = 1;
@@ -416,7 +416,7 @@ static void ab_tick(void) {
   best_tick();
   /* (the row's words are made here, translated, with the kept speed in them) */
   char d[192]; if (best_speed_busy()) snprintf(d, sizeof d, "%s", T("Testing your speed. Stay here a few seconds"));
-  else if (best_on()) snprintf(d, sizeof d, "%s", T1("Set for {n} Mbps. New network? Switch off and on again", "n", store_get("netMbps", "0")));
+  else if (best_on() && best_net_mbps() > 0) snprintf(d, sizeof d, "%s", T1("Set for {n} Mbps. New network? Switch off and on again", "n", store_get("netMbps", "0")));
   else snprintf(d, sizeof d, "%s", T("Play starts the best stream for this TV and your internet speed"));
   if (strcmp(playBase[4].ds, d)) { snprintf(playBase[4].ds, sizeof playBase[4].ds, "%s", d); playBase[4].raw = 0; play_layout(); S.dirty = 1; }
 }

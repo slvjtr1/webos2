@@ -138,6 +138,10 @@ for f in "$ROOT"/src/core/*.c "$ROOT"/src/ui/*.c "$ROOT"/src/screens/*.c "$ROOT"
   if [ ! -f "$o" ] || [ "$f" -nt "$o" ] || [ -n "$(find "$ROOT/src" -name '*.h' -newer "$o" | head -1)" ] || [ "$B/sbkeys.h" -nt "$o" ] || [ "$B/sbxk.h" -nt "$o" ]; then
     case "$f" in *.m) $CC $CFLAGS -fobjc-arc -c "$f" -o "$o" ;;
       */core/sbx.c) $CC $CFLAGS -fstack-protector-strong -fvisibility=hidden -c "$f" -o "$o" ;;   # (the account codec: the compiler's hardening on its own file, the rest of the app as it was)
+      # Keep the renderer, player and media workers at -O2. Compact navigation
+      # and settings code to reduce the installed executable on small TVs.
+      */screens/settings.c|*/screens/setup.c|*/screens/detail.c|*/screens/login.c|*/screens/discover.c|*/screens/library.c|*/screens/search.c|*/screens/addons.c|*/screens/board.c)
+        $CC $CFLAGS -Os -c "$f" -o "$o" ;;
       *) $CC $CFLAGS -c "$f" -o "$o" ;; esac
   fi
   OBJS+=("$o")

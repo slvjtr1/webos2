@@ -1,5 +1,6 @@
 #include "core/hproxy.h"
 #include "core/read_ahead.h"
+#include "core/relay_range.h"
 #include <errno.h>
 #include "core/net.h"
 #include "core/sbdts.h"
@@ -37,7 +38,8 @@ static int send_all(int fd, const void *p, size_t n) { const char *c = p; while 
 /* one answer's head, kept until its end so it is sent once, for the last hop (redirects are followed here) */
 typedef struct { int fd, head, sent, status, failed; char hdr[2048]; size_t hl; const Ent *e;
   int pl, sniff; char base[4096]; unsigned char *buf; size_t bl, bc; char pend[3072]; int pendN;
-  ReadAhead ahead; size_t passed; int eligible;
+  ReadAhead ahead; long long passed, nextCache; int eligible; Uint32 lastData;
+  RelayRange original, continuation; long long resumeAt;
   int viaFin, retry; long long at; void *tapSt; unsigned tapId; } Conn; /* at: the file offset of the next byte to the TV; tapSt: its tap's state (NULL none) */
 /* pl: an HLS playlist, kept whole to be rewritten; base: its address after redirects; sniff: its first bytes awaited
    (a playlist by its content though not by its address or type), its head (pend) held until they tell */
@@ -66,9 +68,12 @@ static void tap_feed(Conn *c, const unsigned char *p, size_t n) { if (!n) return
   if (c->tapSt) c->e->tap->feed(c->tapSt, p, (long)n); }
 /* The TV reads in bursts. Keep downloading while its socket is full, sharing
    a single memory budget across overlapping requests during a seek. */
-static int cacheEnabled = 1, cacheMB;
-void hproxy_smart_cache(int enabled) {
-  pthread_mutex_lock(&mu); cacheEnabled = enabled; pthread_mutex_unlock(&mu);
+static int cacheEnabled = 1, cacheMB, cacheSaver;
+static double cacheRate;
+void hproxy_smart_cache(int enabled, int saver, double mbps) {
+  pthread_mutex_lock(&mu);
+  cacheEnabled = enabled || saver; cacheSaver = saver; cacheRate = mbps;
+  pthread_mutex_unlock(&mu);
 }
 int hproxy_cache_bytes(const char *url) {
   unsigned id; const char *p = url ? strstr(url, "/s/") : NULL;
@@ -90,10 +95,15 @@ static int send_video(void *ud, const unsigned char *p, size_t n) {
 }
 static void cache_start(Conn *c) {
   c->eligible = 0;
-  int mb = ahead_budget(plat_mem_free_mb());
+  int freeMB = plat_mem_free_mb();
+  long long remaining = c->original.valid ? c->original.end - c->original.first - c->passed : 0;
   pthread_mutex_lock(&mu);
-  if (mb > 48 - cacheMB) mb = 48 - cacheMB;
-  if (!cacheEnabled || mb < 4) mb = 0;
+  int mb = cacheEnabled ? ahead_plan(freeMB, cacheMB, cacheSaver, cacheRate, remaining) : 0;
+  /* The previous socket may still own the budget during a seek. */
+  if (!mb && cacheEnabled && (cacheMB || freeMB >= 0) && (!remaining || remaining >= (4 << 20))) {
+    c->eligible = 1;
+    c->nextCache = c->passed + (cacheMB ? (2 << 20) : (16 << 20));
+  }
   cacheMB += mb;
   pthread_mutex_unlock(&mu);
   if (!mb) return;
@@ -121,6 +131,7 @@ static int overridden(const Ent *e, const char *line) { /* the addon's response 
 }
 static void on_hdr(const char *line, void *ud) {
   Conn *c = ud; if (c->sent) return;
+  relay_header(&c->original, line);
   int code; if (sscanf(line, "HTTP/%*s %d", &code) == 1) { c->status = code; c->hl = 0; return; } /* a new hop */
   if (!strncasecmp(line, "location:", 9)) { char loc[4096], nb[4096]; const char *v = line + 9; while (*v == ' ') v++; snprintf(loc, sizeof loc, "%.*s", (int)strcspn(v, "\r\n"), v); url_resolve(c->base, loc, nb, sizeof nb); snprintf(c->base, sizeof c->base, "%s", nb); } /* where the playlist really is: its own lines are beside it */
   if (!strncasecmp(line, "content-range:", 14)) { long long a; if (sscanf(line + 14, " bytes %lld-", &a) == 1 && a >= 0) c->at = a; } /* (the TV's tap: where these bytes sit in the file) */
@@ -142,6 +153,7 @@ static int on_body(const unsigned char *p, size_t n, void *ud) {
   if (!p) {
     /* libcurl asks even when the CDN stalls. Stop an abandoned seek promptly. */
     if (!c->ahead.bytes) return 1;
+    if (c->original.valid && c->original.tag[0] && SDL_GetTicks() - c->lastData > 8000) return 0;
     pthread_mutex_lock(&c->ahead.lock);
     int ok = !c->ahead.failed;
     pthread_mutex_unlock(&c->ahead.lock);
@@ -149,19 +161,54 @@ static int on_body(const unsigned char *p, size_t n, void *ud) {
   }
   if (!c->sent) return 1;
   if (c->sniff) { if (!buf_add(c, p, n)) { c->failed = 1; return 0; } int m = m3u_start(c->buf, c->bl); if (m < 0) return 1;
-    if (m) { c->sniff = 0; c->pl = 1; return 1; } return sniff_pass(c); } /* a playlist by its first line: kept whole as one */
+    if (m) { c->sniff = 0; c->pl = 1; return 1; } c->passed = (long long)c->bl; return sniff_pass(c); } /* a playlist by its first line: kept whole as one */
   if (c->pl) { if (c->bl + n > 8u << 20) { c->failed = 1; return 0; } /* (a playlist is a few KB; 8 MB is not one) */
     if (!buf_add(c, p, n)) { c->failed = 1; return 0; } return 1; }
-  if (c->eligible && c->status >= 200 && c->status < 300) {
-    c->passed += n;
-    if (c->passed >= (1u << 20)) cache_start(c);
-  }
+  if (c->eligible && c->status >= 200 && c->status < 300 && c->passed >= c->nextCache)
+    cache_start(c);
+  c->passed += (long long)n;
   if (!(c->ahead.bytes ? ahead_push(&c->ahead, p, n) : send_video(c, p, n))) {
     c->failed = 1;
     return 0;
   }
+  c->lastData = SDL_GetTicks();
   return 1;
 }
+static void resume_hdr(const char *line, void *ud) {
+  Conn *c = ud;
+  relay_header(&c->continuation, line);
+}
+static int resume_body(const unsigned char *p, size_t n, void *ud) {
+  Conn *c = ud;
+  if (!p) return on_body(NULL, 0, c);
+  RelayRange *r = &c->continuation;
+  long long next = c->original.first + c->passed;
+  if (!relay_continue(&c->original, c->resumeAt, r) || next < r->first ||
+      next > r->end || (long long)n > r->end - next) return 0;
+  return on_body(p, n, c);
+}
+/* One local HTTP response, one set of headers. Resume only under a strong
+   validator and reject servers that ignore Range or change the object. */
+static void resume_direct(Conn *c, const char *url) {
+  RelayRange *r = &c->original;
+  if (!r->valid || !r->tag[0] || c->failed || c->pl || c->sniff || c->head ||
+      !c->ahead.bytes || strcasestr(c->e->req, "range:")) return;
+  for (int retry = 0; retry < 2; retry++) {
+    if (c->passed <= 0 || c->passed >= r->end - r->first) return;
+    c->lastData = SDL_GetTicks();
+    if (!on_body(NULL, 0, c)) return;
+    long long next = r->first + c->passed;
+    char hdr[1024];
+    snprintf(hdr, sizeof hdr, "%s%sRange: bytes=%lld-%lld\nIf-Range: %s\n",
+             c->e->req, c->e->req[0] && c->e->req[strlen(c->e->req)-1] != '\n' ? "\n" : "",
+             next, r->end-1, r->tag);
+    memset(&c->continuation, 0, sizeof c->continuation);
+    c->resumeAt = next;
+    int status = net_pipe_sync_ct(url, hdr, 0, resume_hdr, resume_body, c, 8, 4000);
+    if (status != 0 || c->failed) return;
+  }
+}
+
 /* an HLS playlist through here: every address in it (variants, segments, keys, init sections, audio and subtitle
    renditions) made one of ours, so each is fetched with the stream's headers too. Before, the playlist came through
    with them and everything it named went straight to its server without: a stream whose server checks them played
@@ -490,7 +537,12 @@ static void *serve(void *a) {
         if (e.tap && !c.head && !c.pl) c.tapId = id;
         c.eligible = !c.head && !c.pl && !(us && !strncmp(us, "/u/", 3)) &&
                      (e.own || e.req[0] || e.resp[0]);
+        pthread_mutex_lock(&mu);
+        c.nextCache = cacheSaver ? (256 << 10) : (1 << 20);
+        int recover = cacheEnabled && c.eligible;
+        pthread_mutex_unlock(&mu);
         st = net_pipe_sync(go, hdrs, c.head, on_hdr, on_body, &c, 60);
+        if (recover && st <= 0) resume_direct(&c, go);
         cache_finish(&c);
         if (c.tapSt) { e.tap->close(c.tapSt); c.tapSt = NULL; }
         if (!c.retry) break;

@@ -166,7 +166,8 @@ void voice_feed(void *session, int track, double t, const unsigned char *p, long
     strcpy(V.batch->caps, V.caps);
   }
   Batch *b = V.batch;
-  if (b->count && (t <= b->last || t - b->last > .18)) b->used = b->count = 0;
+  if (b->count && t <= b->last) goto done;
+  if (b->count && t - b->last > .18) b->used = b->count = 0;
   if (b->used + n > MAX_BYTES || b->count >= MAX_PACKETS) {
     free(b); V.batch = NULL; V.session = NULL; goto done;
   }
@@ -176,7 +177,7 @@ void voice_feed(void *session, int track, double t, const unsigned char *p, long
   b->used += n; b->size[b->count++] = n;
   if (t - b->first >= 24) {
     pthread_t thread;
-    V.batch = NULL; V.after = t + 40;
+    V.batch = NULL; V.after = t + 4;
     if (pthread_create(&thread, NULL, worker, b)) { V.session = NULL; free(b); }
     else { V.busy = 1; pthread_detach(thread); }
   }

@@ -110,7 +110,7 @@ static int prepAllowed;
 void sp_mem_level(int lvl) { spMemLvl = lvl; }
 /* a conversion opening (DTS, Dolby Vision): nothing read or made beside it but the finger's pictures until its stream
    plays (a one-core Samsung spent 6 s of its core on 28 pictures while the converter needed it, and the film never came) */
-void sp_hold(int on) { if (spHold != on) { spHold = on; fprintf(stderr, "[seekprev] %s\n", on ? "a conversion opening: the pictures wait" : "the conversion plays: the pictures go on"); } }
+void sp_hold(int on) { if (spHold != on) { spHold = on; fprintf(stderr, "[seekprev] %s\n", on ? "preview reads paused for playback" : "preview reads resumed"); } }
 static int sp_low_ram(void) {
 #ifdef SB_ANDROIDTV
   int mb = plat_mem_total_mb(); return mb > 0 && mb < 2500;
@@ -365,19 +365,19 @@ static void *decode_run(void *arg) { Ctx *c = arg; void *dec = NULL; int lowered
 /* ---- the pictures kept on this device: a film opened again has its whole bar at once ----
    One file per film in the app's own storage, named by its title, episode, file size and keyframe count (never the
    link): the pictures as made (JPEG), with their keyframes. Written on pause and as the film closes, through a temporary
-   file and a rename. All of them together at most 5 % of the free space and 200 MB, the least recently used going
-   first; none at all with under 200 MB free. */
+   file and a rename. Trim least-used preview files first and leave space for playback. */
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <dirent.h>
 #include <utime.h>
-#define CACHE_MAX (200LL << 20)
 #ifdef SB_PHONE
+#define CACHE_MAX (200LL << 20)
 #define CACHE_FREE_MIN (200LL << 20)
 #define CACHE_SHARE 20
 #else
-#define CACHE_FREE_MIN (40LL << 20)   /* (a TV with little free space keeps at least the last films: a few MB each) */
-#define CACHE_SHARE 10
+#define CACHE_MAX (64LL << 20)
+#define CACHE_FREE_MIN (128LL << 20)
+#define CACHE_SHARE 25
 #endif
 static int cache_dir(char *out, size_t cap) { const char *d = plat_data_dir(); if (!d || !*d) return 0; snprintf(out, cap, "%s/prev", d); mkdir(out, 0700); return 1; }
 static unsigned key_hash(const char *key) { char k[256]; snprintf(k, sizeof k, "%s", key ? key : ""); { char *q = strchr(k, '|'); if (q) q = strchr(q + 1, '|'); if (q) *q = 0; } /* (the title and episode) */
@@ -395,6 +395,11 @@ int sp_cache_find(const char *key, char *out, size_t cap) { char d[1100]; if (!c
   closedir(dd); if (found) ref_write(d, kh, out); return found; }
 /* a previews file from another device (a phone's download cast here): kept under this film's name, read when it opens */
 static void cache_load(Ctx *c);
+static long long cache_free(const char *d);
+static void cache_trim(const char *d);
+static int cache_room(long long fr, long long bytes) {
+  return bytes > 0 && bytes <= CACHE_MAX && bytes <= fr / CACHE_SHARE && fr - bytes >= CACHE_FREE_MIN;
+}
 static void kt_name(const char *sp, char *out, size_t cap);
 /* a kept file's head for this film: its keyframe count and how many pictures it holds (0: none) */
 static int cache_peek(Ctx *c, int *nk, int *W, int *H) { char fn[1200]; cache_name(c, fn, sizeof fn); if (!fn[0]) return 0; FILE *f = fopen(fn, "rb"); if (!f) return 0; char mg[6] = ""; int n = 0;
@@ -407,11 +412,12 @@ void sp_reload(const char *key) { pthread_mutex_lock(&gmu); Ctx *c = cur; if (c 
     cache_load(c); pthread_mutex_unlock(&c->mu); } pthread_mutex_unlock(&gmu); } /* (taken while the film was already open: its pictures now) */
 int sp_import(const char *key, const unsigned char *b, size_t n) { int nk = 0, W = 0, H = 0, cnt = 0; if (!b || n < 21 || memcmp(b, "SBPV1", 5)) return 0; memcpy(&nk, b + 5, 4); memcpy(&W, b + 9, 4); memcpy(&H, b + 13, 4); memcpy(&cnt, b + 17, 4);
   if (nk < 4 || nk > 200000 || W < 64 || W > 1024 || H < 32 || H > 1024 || cnt <= 0 || cnt > nk) return 0; char d[1100]; if (!cache_dir(d, sizeof d)) return 0; unsigned kh = key_hash(key); char fn[1200], tmp[1300]; name_for(d, kh, nk, fn, sizeof fn); snprintf(tmp, sizeof tmp, "%s.tmp", fn);
-  FILE *f = fopen(tmp, "wb"); if (!f) return 0; int ok = fwrite(b, 1, n, f) == n; if (fclose(f)) ok = 0; if (!ok || rename(tmp, fn)) { unlink(tmp); return 0; } ref_write(d, kh, fn); fprintf(stderr, "[seekprev] %d pictures taken from the phone (%zu KB, %dx%d)\n", cnt, n / 1024, W, H); return 1; }
+  if (!cache_room(cache_free(d), n)) return 0;
+  FILE *f = fopen(tmp, "wb"); if (!f) return 0; int ok = fwrite(b, 1, n, f) == n; if (fclose(f)) ok = 0; if (!ok || rename(tmp, fn)) { unlink(tmp); return 0; } ref_write(d, kh, fn); cache_trim(d); fprintf(stderr, "[seekprev] %d pictures taken from the phone (%zu KB, %dx%d)\n", cnt, n / 1024, W, H); return 1; }
 static long long cache_free(const char *d) { struct statvfs v; if (statvfs(d, &v)) return -1; return (long long)v.f_bavail * (long long)v.f_frsize; }
-static void cache_trim(const char *d) { long long fr = cache_free(d), cap = fr > 0 ? fr / CACHE_SHARE : 0; if (cap > CACHE_MAX) cap = CACHE_MAX; /* (the least recently used go until all fit) */
+static void cache_trim(const char *d) { long long fr = cache_free(d), cap = fr > 0 ? fr / CACHE_SHARE : 0; if (fr < 0) return; if (cap > CACHE_MAX) cap = CACHE_MAX; /* (the least recently used go until all fit) */
   for (int round = 0; round < 64; round++) { DIR *dd = opendir(d); if (!dd) return; struct dirent *e; long long tot = 0; time_t old = 0; char oldN[512] = "";
-    while ((e = readdir(dd))) { if (!strstr(e->d_name, ".sp")) continue; char f[1700]; snprintf(f, sizeof f, "%s/%s", d, e->d_name); struct stat st; if (stat(f, &st)) continue; tot += st.st_size; if (!oldN[0] || st.st_mtime < old) { old = st.st_mtime; snprintf(oldN, sizeof oldN, "%s", e->d_name); } }
+    while ((e = readdir(dd))) { size_t len = strlen(e->d_name); if (len < 4 || strcmp(e->d_name + len - 3, ".sp")) continue; char f[1700]; snprintf(f, sizeof f, "%s/%s", d, e->d_name); struct stat st; if (stat(f, &st)) continue; tot += st.st_size; if (!oldN[0] || st.st_mtime < old) { old = st.st_mtime; snprintf(oldN, sizeof oldN, "%s", e->d_name); } }
     closedir(dd); if (tot <= cap || !oldN[0]) return; char f[1700]; snprintf(f, sizeof f, "%s/%s", d, oldN); unlink(f); { char kf[1700]; kt_name(f, kf, sizeof kf); if (strcmp(kf, f)) unlink(kf); } } } /* (its keyframe times with it) */
 static void cache_load(Ctx *c) { char fn[1200]; cache_name(c, fn, sizeof fn); if (!fn[0]) return; FILE *f = fopen(fn, "rb"); if (!f) return; char mg[6] = ""; int nk = 0, W = 0, H = 0, n = 0, got = 0;
   if (fread(mg, 1, 5, f) != 5 || memcmp(mg, "SBPV1", 5) || fread(&nk, 4, 1, f) != 1 || fread(&W, 4, 1, f) != 1 || fread(&H, 4, 1, f) != 1 || fread(&n, 4, 1, f) != 1 || nk != c->nk || (W != c->W && c->got) || W < 64 || W > 1024 || H < 32 || H > 1024 || n < 0 || n > nk) { fclose(f); return; }
@@ -431,7 +437,8 @@ typedef struct { char fn[1200]; int nk, W, H, n; unsigned kh; int *k, *len, *ktm
 static int kt_write(const char *sp, const int *ms, int nk);
 static void *sp_cache_write(void *a) { SaveJob *j = a; nice_to(10); char d[1100]; snprintf(d, sizeof d, "%s", j->fn); char *sl = strrchr(d, '/'); if (sl) *sl = 0;
   long long fr = cache_free(d); long long sz = 21; for (int i = 0; i < j->n; i++) sz += 8 + j->len[i];
-  if (fr > CACHE_FREE_MIN + sz) { char tmp[1300]; snprintf(tmp, sizeof tmp, "%s.tmp", j->fn); FILE *f = fopen(tmp, "wb"); int ok = f != NULL;
+  if (j->ktms) sz += 16 + 8LL * j->nk;
+  if (cache_room(fr, sz)) { char tmp[1300]; snprintf(tmp, sizeof tmp, "%s.tmp", j->fn); FILE *f = fopen(tmp, "wb"); int ok = f != NULL;
     if (ok) { ok = fwrite("SBPV1", 1, 5, f) == 5 && fwrite(&j->nk, 4, 1, f) == 1 && fwrite(&j->W, 4, 1, f) == 1 && fwrite(&j->H, 4, 1, f) == 1 && fwrite(&j->n, 4, 1, f) == 1;
       for (int i = 0; ok && i < j->n; i++) ok = fwrite(&j->k[i], 4, 1, f) == 1 && fwrite(&j->len[i], 4, 1, f) == 1 && fwrite(j->jpg[i], 1, j->len[i], f) == (size_t)j->len[i]; if (fclose(f)) ok = 0; }
     if (ok && !rename(tmp, j->fn)) { if (j->ktms) kt_write(j->fn, j->ktms, j->nk); fprintf(stderr, "[seekprev] %d pictures kept on this device (%lld KB)\n", j->n, sz / 1024); ref_write(d, j->kh, j->fn); cache_trim(d); } else unlink(tmp); }

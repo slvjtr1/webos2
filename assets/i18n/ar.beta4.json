@@ -1,0 +1,9 @@
+{
+  "Unknown": "غير معروف",
+  "Unsupported": "غير مدعوم",
+  "Likely smooth": "سلس على الأرجح",
+  "High risk": "احتمال تقطّع عالٍ",
+  "Still loading subtitles": "ما زال تحميل الترجمة جاريًا",
+  "File match": "مطابقة الملف",
+  "Data saver prefers smaller files and uses a rolling memory buffer for direct playback": "يفضّل توفير البيانات الملفات الأصغر ويستخدم ذاكرة مؤقتة متجددة للبث المباشر"
+}

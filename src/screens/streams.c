@@ -42,7 +42,7 @@ static struct {
   Group groups[MAXG]; int ng; unsigned tok; int loading; double t; char key[160];
   char type[16], id[SB_ID], vid[SB_VID], title[256], ep[400];
   int filter, chipIdx; int chips[MAXG + 1]; int nchips; QT chipsX;
-  StreamRating rating[MAXITEMS]; int duration, capsKnown; float badgeWidth;
+  StreamRating rating[MAXITEMS]; int duration, runtime; unsigned revision; float badgeWidth;
   const Stream *items[MAXITEMS]; int itemGroup[MAXITEMS], kind[MAXITEMS]; int n, idx; QT listY; Nudge nudge; FPill pill;
   float itemH[MAXITEMS], itemY[MAXITEMS], headY[MAXITEMS]; int laid; double nwAt[MAXITEMS]; double enterAt; /* the rows rise in one after another from here (opening, a new filter) */
   const Stream *seen[MAXITEMS]; int nseen; char bestSum[192], resumeSum[192]; int bestShown;
@@ -69,7 +69,8 @@ static void rebuild(void) {
   const Stream *sel = S.idx < S.n ? S.items[S.idx] : NULL; int selKind = S.idx < S.n ? S.kind[S.idx] : 0; double now = app_now();
   memset(S.rating, 0, sizeof S.rating);
   S.duration = best_dur(sb_meta_cached(S.type, S.id), S.type);
-  S.capsKnown = best_caps() != NULL;
+  S.runtime = best_runtime(sb_meta_cached(S.type, S.id));
+  S.revision = best_revision();
   int n = 0; double nw[MAXITEMS];
   for (int g = 0; g < S.ng && n < MAXITEMS - 1; g++) { if (!S.groups[g].n) continue; if (S.filter >= 0 && g != S.filter) continue;
     int lim = S.filter >= 0 || S.groups[g].n < PER_ALL ? S.groups[g].n : PER_ALL;
@@ -240,7 +241,7 @@ static void layout(void) {
 static void tick(float dt) {
   tween_tick(&S.x, dt > 0.034f ? 0.034f : dt); tween_tick(&S.op, dt > 0.034f ? 0.034f : dt); tween_tick(&S.out, dt); if (S.closing && !S.out.on && S.out.v <= 0) S.closing = 0;
   nudge_tick(&S.nudge, dt); qt_tick(&S.chipsX, dt); qt_tick(&S.listY, dt); fpill_tick(&S.pill, dt); sglass_tick(&S.glass, dt);
-  if (!S.capsKnown && best_caps()) { S.capsKnown = 1; memset(S.rating, 0, sizeof S.rating); }
+  if (S.revision != best_revision()) rebuild();
   layout(); float y = S.idx > 0 && S.idx - 1 < S.n ? S.itemY[S.idx - 1] : 0; /* the card above the focus stays fully visible */
   qt_to(&S.listY, -y, 0.24f);
   if (S.zone == 0 && S.idx < S.n) fpill_to(&S.pill, 0, S.itemY[S.idx], LW, S.itemH[S.idx], GLIDE_DUR); else fpill_hide(&S.pill);
@@ -386,7 +387,7 @@ static void draw(void) {
     float badge = badge_space(i);
     if (badge && !S.rating[i]) {
       BestFacts facts;
-      best_facts(S.items[i], NULL, -1, S.duration, &facts);
+      best_facts(S.items[i], NULL, -1, S.runtime, &facts);
       S.rating[i] = facts.rating;
     }
     float badgeY = ty + NM_LH / 2;

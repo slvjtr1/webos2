@@ -22,6 +22,25 @@ static int ahead_budget(int freeMB) {
   return freeMB >= 400 ? 48 : freeMB >= 240 ? 24 : freeMB >= 128 ? 12 : freeMB >= 80 ? 4 : 0;
 }
 
+/* Aim for 12 seconds in Data saver. Cap the aggregate even during a
+   seek. Small videos and short range requests use smaller allocations. */
+static int ahead_plan(int freeMB, int inUse, int saver, double mbps, long long remaining) {
+  int mb = ahead_budget(freeMB);
+  if (saver) {
+    if (freeMB >= 560) mb = 64;
+    int target = mbps > 0 && mbps < 44 ? (int)(mbps * 1.5) + 1 : 64;
+    if (target < 8) target = 8;
+    if (mb > target) mb = target;
+  }
+  int available = (saver ? 64 : 48) - inUse;
+  if (mb > available) mb = available;
+  if (remaining > 0 && remaining < ((long long)64 << 20)) {
+    int left = (int)((remaining + 1048575) >> 20);
+    if (mb > left) mb = left;
+  }
+  return mb >= 4 ? mb : 0;
+}
+
 static void *ahead_drain(void *arg) {
   ReadAhead *q = arg;
   pthread_mutex_lock(&q->lock);

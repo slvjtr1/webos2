@@ -54,6 +54,19 @@ int voice_match(const VoiceWindow *w, const Cue *c, int n, double *offset) {
   return 1;
 }
 
+/* A single loud passage can look like speech. Require the same lag in
+   two non-overlapping sections before changing the viewer's timing. */
+int voice_initial(VoiceDrift *d, double at, double delta, double *step) {
+  if (!isfinite(delta) || !isfinite(at)) return 0;
+  if (!d->count || at - d->last < 24 || at - d->last > 120 || fabs(delta - d->candidate) > .25) {
+    d->candidate = delta; d->last = at; d->count = 1; return 0;
+  }
+  *step = .5 * (delta + d->candidate);
+  if (fabs(*step) < .15) *step = 0;
+  d->count = 0;
+  return 1;
+}
+
 /* Never chase one ambiguous pause. Correct gradual drift only after two
    separate windows agree. A large jump needs a fresh manual sync. */
 int voice_confirm(VoiceDrift *d, double at, double delta, double *step) {

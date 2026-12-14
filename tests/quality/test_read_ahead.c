@@ -10,7 +10,31 @@ static int accept_bytes(void *ctx, const unsigned char *p, size_t n) {
   s->pos += n;
   return 1;
 }
-int main(void) {
+static int check_block(void *ctx, const unsigned char *p, size_t n) {
+  unsigned long long *pos = ctx;
+  for (size_t i = 0; i < n; i += 4096) assert(p[i] == (unsigned char)((*pos+i) >> 20));
+  *pos += n;
+  return 1;
+}
+int main(int argc, char **argv) {
+  assert(ahead_plan(600, 0, 1, 50, 0) == 64);
+  assert(ahead_plan(600, 60, 1, 50, 0) == 4);
+  assert(ahead_plan(600, 64, 1, 50, 0) == 0);
+  assert(ahead_plan(200, 0, 1, 30, 0) == 12);
+  assert(ahead_plan(600, 0, 1, 5, 0) == 8);
+  assert(ahead_plan(600, 0, 1, 50, 10000) == 0);
+  if (argc > 1 && !strcmp(argv[1], "--large")) {
+    ReadAhead buf;
+    unsigned long long bytes = 0;
+    static unsigned char chunk[1 << 20];
+    assert(ahead_open(&buf, 4 << 20, check_block, &bytes));
+    for (unsigned i = 0; i < 24 * 1024; i++) {
+      memset(chunk, (unsigned char)i, sizeof chunk);
+      assert(ahead_push(&buf, chunk, sizeof chunk));
+    }
+    assert(ahead_finish(&buf) && bytes == (24ull << 30));
+    printf("PASS %llu bytes, 4 MiB rolling buffer\n", bytes);
+  }
   assert(!ahead_budget(-1) && !ahead_budget(72));
   assert(ahead_budget(85) == 4 && ahead_budget(130) == 12);
   assert(ahead_budget(250) == 24 && ahead_budget(600) == 48);

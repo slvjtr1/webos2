@@ -33,5 +33,11 @@ int main(void) {
   assert(!voice_confirm(&drift, 132, -.5, &offset));
   assert(!voice_confirm(&drift, 200, .55, &offset));
   assert(!voice_confirm(&drift, 270, 2, &offset));
+  assert(!voice_initial(&drift, 10, 2.5, &offset));
+  assert(!voice_initial(&drift, 20, 2.5, &offset));
+  assert(!voice_initial(&drift, 50, -1.5, &offset));
+  assert(voice_initial(&drift, 80, -1.6, &offset) && fabs(offset+1.55) < .001);
+  assert(!voice_initial(&drift, 110, .1, &offset));
+  assert(voice_initial(&drift, 140, .05, &offset) && offset == 0);
   puts("PASS voice envelope, positive/negative offset, silence, ambiguity, drift");
 }

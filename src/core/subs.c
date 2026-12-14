@@ -226,11 +226,17 @@ int subs_os_hash(const char *url, double *size, char out[17]) {
 /* what an entry says of the file it was made for: its name, and whether the video's hash found it ("m": "h" on
    OpenSubtitles' answers; other addons' own words for it) */
 void subs_entry_facts(SubEntry *e, const struct cJSON *s) {
-  const char *rel = js_str(s, "subtitleFileName", js_str(s, "releaseName", js_str(s, "release", ""))); snprintf(e->rel, sizeof e->rel, "%s", rel);
+  const char *rel = js_str(s, "subtitleFileName", js_str(s, "releaseName", js_str(s, "release", js_str(s, "filename", "")))); snprintf(e->rel, sizeof e->rel, "%s", rel);
   const char *m = js_str(s, "m", ""); const cJSON *hm = cJSON_GetObjectItemCaseSensitive(s, "hashMatch"); const char *mb = js_str(s, "matchedBy", "");
-  e->hm = !strcmp(m, "h") || cJSON_IsTrue(hm) || (cJSON_IsNumber(hm) && hm->valuedouble > 0) || strstr(mb, "hash") != NULL;
+  e->hm = !strcmp(m, "h") || cJSON_IsTrue(hm) || (cJSON_IsNumber(hm) && hm->valuedouble > 0) || !strcasecmp(mb, "hash") || !strcasecmp(mb, "moviehash") ||
+          !strcasecmp(mb, "videoHash") || (cJSON_IsString(hm) && !strcasecmp(hm->valuestring, "true"));
   const cJSON *fm = cJSON_GetObjectItemCaseSensitive(s, "fpsMilli"); double fp = cJSON_IsNumber(fm) ? fm->valuedouble : cJSON_IsString(fm) ? atof(fm->valuestring) : 0;
   e->fps = fp > 10000 && fp < 61000 ? fp / 1000 : 0;
+  if (!e->fps) {
+    const cJSON *rate = cJSON_GetObjectItemCaseSensitive(s, "fps");
+    double v = cJSON_IsNumber(rate) ? rate->valuedouble : cJSON_IsString(rate) ? atof(rate->valuestring) : 0;
+    if (v >= 10 && v <= 60) e->fps = v;
+  }
   e->forced = forcedsubs_entry(s, e->label);
 }
 /* the hash worked out for the stream last asked about (the reference Auto-sync uses asks again with it) */
