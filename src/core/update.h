@@ -10,6 +10,7 @@ void        update_tick(float dt);          /* every frame (the start check, the
 void        update_check(int manual);       /* manual: now, with a toast for "latest" / "could not check" */
 void        update_channel_changed(void);
 int         update_is_beta(void);
+const char *update_alpha_tag(void);
 void        update_install(void);
 const char *update_current(void);           /* the running version (appinfo.json) */
 const char *update_avail(void);             /* the newer version, or NULL */

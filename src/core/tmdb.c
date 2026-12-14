@@ -3,6 +3,7 @@
 #include "core/tmdb.h"
 #include "core/httpd.h"
 #include "core/store.h"
+#include "core/storage_budget.h"
 #include "core/i18n.h"
 #include "core/app.h"
 #include "core/json.h"
@@ -66,8 +67,15 @@ static char phoneKey[420]; static unsigned phoneKeyGen, seenKeyGen;  /* a key sa
 static int key_ok(const char *k) { size_t n = strlen(k); if (n < 20 || n > 400) return 0; for (const char *p = k; *p; p++) if (!isalnum((unsigned char)*p) && *p != '.' && *p != '_' && *p != '-') return 0; return 1; }
 static void strip_ws(const char *in, char *out, size_t cap) { size_t o = 0; for (; *in && o + 1 < cap; in++) if (!isspace((unsigned char)*in)) out[o++] = *in; out[o] = 0; }
 static int write_file(const char *p, const char *data, size_t len) {
-  char tmp[1300]; snprintf(tmp, sizeof tmp, "%s.tmp", p); FILE *f = fopen(tmp, "wb"); if (!f) return 0;
-  size_t w = fwrite(data, 1, len, f); fclose(f); if (w != len) { remove(tmp); return 0; } return rename(tmp, p) == 0;
+  struct stat st; long long oldSz = (!stat(p, &st) && S_ISREG(st.st_mode)) ? (long long)st.st_size : 0;
+  if (!budget_reserve(SB_BUD_CACHE, (long long)len, p)) return 0;
+  char tmp[1300]; snprintf(tmp, sizeof tmp, "%s.tmp", p); FILE *f = fopen(tmp, "wb");
+  if (!f) { budget_release(SB_BUD_CACHE, (long long)len, 0); return 0; }
+  size_t w = fwrite(data, 1, len, f); int fc = fclose(f);
+  if (w != len || fc != 0) { remove(tmp); budget_release(SB_BUD_CACHE, (long long)len, 0); return 0; }
+  int ok = rename(tmp, p) == 0; if (!ok) remove(tmp);
+  budget_release(SB_BUD_CACHE, (long long)len, ok ? (long long)len - oldSz : 0);
+  return ok;
 }
 static char *read_file(const char *p, size_t *len) {
   FILE *f = fopen(p, "rb"); if (!f) return NULL; fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);

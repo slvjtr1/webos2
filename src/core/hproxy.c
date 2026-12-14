@@ -1,6 +1,7 @@
 #include "core/hproxy.h"
 #include "core/read_ahead.h"
 #include "core/relay_range.h"
+#include "core/storage_budget.h"
 #include <errno.h>
 #include "core/net.h"
 #include "core/sbdts.h"
@@ -68,8 +69,19 @@ static void tap_feed(Conn *c, const unsigned char *p, size_t n) { if (!n) return
   if (c->tapSt) c->e->tap->feed(c->tapSt, p, (long)n); }
 /* The TV reads in bursts. Keep downloading while its socket is full, sharing
    a single memory budget across overlapping requests during a seek. */
-static int cacheEnabled = 1, cacheMB, cacheSaver;
-static double cacheRate;
+static int cacheEnabled = 1, cacheMB, cacheSaver, videoBusy;
+static double cacheRate, rxBps, rxWindowAt;
+static long long rxTotalBytes, rxWindowBytes;
+static unsigned seekEpoch = 1;
+static double mono_s(void);
+
+double hproxy_rx_bps(void) { pthread_mutex_lock(&mu); double r = rxBps; pthread_mutex_unlock(&mu); return r; }
+long long hproxy_session_rx_bytes(void) { pthread_mutex_lock(&mu); long long b = rxTotalBytes; pthread_mutex_unlock(&mu); return b; }
+void hproxy_prioritize_video(int busy) { __atomic_store_n(&videoBusy, busy ? 1 : 0, __ATOMIC_RELEASE); }
+int hproxy_video_busy(void) { return __atomic_load_n(&videoBusy, __ATOMIC_ACQUIRE); }
+void hproxy_note_seek(void) { __atomic_add_fetch(&seekEpoch, 1, __ATOMIC_RELAXED); }
+unsigned hproxy_seek_epoch(void) { return __atomic_load_n(&seekEpoch, __ATOMIC_RELAXED); }
+
 void hproxy_smart_cache(int enabled, int saver, double mbps) {
   pthread_mutex_lock(&mu);
   cacheEnabled = enabled || saver; cacheSaver = saver; cacheRate = mbps;
@@ -167,6 +179,21 @@ static int on_body(const unsigned char *p, size_t n, void *ud) {
   if (c->eligible && c->status >= 200 && c->status < 300 && c->passed >= c->nextCache)
     cache_start(c);
   c->passed += (long long)n;
+  budget_note_net_rx((long long)n);
+  {
+    double now = mono_s();
+    pthread_mutex_lock(&mu);
+    rxTotalBytes += (long long)n;
+    rxWindowBytes += (long long)n;
+    if (rxWindowAt <= 0) rxWindowAt = now;
+    double dt = now - rxWindowAt;
+    if (dt >= 0.5) {
+      double inst = (double)rxWindowBytes * 8.0 / dt;
+      rxBps = rxBps > 0 ? rxBps * 0.65 + inst * 0.35 : inst;
+      rxWindowBytes = 0; rxWindowAt = now;
+    }
+    pthread_mutex_unlock(&mu);
+  }
   if (!(c->ahead.bytes ? ahead_push(&c->ahead, p, n) : send_video(c, p, n))) {
     c->failed = 1;
     return 0;
@@ -191,7 +218,8 @@ static int resume_body(const unsigned char *p, size_t n, void *ud) {
    validator and reject servers that ignore Range or change the object. */
 static void resume_direct(Conn *c, const char *url) {
   RelayRange *r = &c->original;
-  if (!r->valid || !r->tag[0] || c->failed || c->pl || c->sniff || c->head ||
+  const char *val = r->tag[0] ? r->tag : r->lastMod;
+  if (!r->valid || !val[0] || c->failed || c->pl || c->sniff || c->head ||
       !c->ahead.bytes || strcasestr(c->e->req, "range:")) return;
   for (int retry = 0; retry < 2; retry++) {
     if (c->passed <= 0 || c->passed >= r->end - r->first) return;
@@ -201,7 +229,7 @@ static void resume_direct(Conn *c, const char *url) {
     char hdr[1024];
     snprintf(hdr, sizeof hdr, "%s%sRange: bytes=%lld-%lld\nIf-Range: %s\n",
              c->e->req, c->e->req[0] && c->e->req[strlen(c->e->req)-1] != '\n' ? "\n" : "",
-             next, r->end-1, r->tag);
+             next, r->end-1, val);
     memset(&c->continuation, 0, sizeof c->continuation);
     c->resumeAt = next;
     int status = net_pipe_sync_ct(url, hdr, 0, resume_hdr, resume_body, c, 8, 4000);
@@ -228,16 +256,24 @@ static int cmp_var_desc(const void *a, const void *b) {
   if (y->bw != x->bw) return y->bw > x->bw ? 1 : -1;
   return 0;
 }
+static int cmp_var_saver(const void *a, const void *b) {
+  const HlsVar *x = a, *y = b;
+  if (y->pixels != x->pixels) return y->pixels > x->pixels ? 1 : -1;
+  if (x->bw != y->bw) return x->bw < y->bw ? -1 : 1; /* same resolution: prefer lighter bitrate variant */
+  return 0;
+}
 static void send_playlist(Conn *c, unsigned id) {
   size_t cap = c->bl * 3 + 65536, o = 0; char *out = malloc(cap);
   if (!out) { const char *b = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send_all(c->fd, b, strlen(b)); return; }
   char abs[4096], enc[12300];
   #define PUT(s, n) do { size_t _n = (n); if (o + _n < cap) { memcpy(out + o, (s), _n); o += _n; } } while (0)
   #define OURS(u) do { url_resolve(c->base, (u), abs, sizeof abs); pct_enc(abs, enc, sizeof enc); char _p[64]; int _k = snprintf(_p, sizeof _p, "http://127.0.0.1:%d/s/%u/u/", port, id); PUT(_p, (size_t)_k); PUT(enc, strlen(enc)); } while (0)
-  int filterVars = c->e && c->e->maxQual && strstr((const char *)c->buf, "#EXT-X-STREAM-INF:") != NULL;
+  pthread_mutex_lock(&mu); int saverOn = cacheSaver; pthread_mutex_unlock(&mu);
+  int pinTop = c->e && c->e->maxQual;
+  int filterVars = (pinTop || saverOn) && strstr((const char *)c->buf, "#EXT-X-STREAM-INF:") != NULL;
   HlsVar *vars = NULL; int nVars = 0, capVars = 0; long long bestPixels = -1; int hasVars = 0;
   if (filterVars) {
-    /* First pass: collect #EXT-X-STREAM-INF variant blocks so we can pin top resolution + highest bandwidth first */
+    /* First pass: collect #EXT-X-STREAM-INF variant blocks so we can pin top res OR prefer lighter same-res in Data Saver */
     for (char *ln = (char *)c->buf; ln && *ln; ) {
       char *nl = strchr(ln, '\n'); size_t L = nl ? (size_t)(nl - ln) : strlen(ln); size_t T = L; if (T && ln[T - 1] == '\r') T--;
       if (T > 18 && !strncmp(ln, "#EXT-X-STREAM-INF:", 18)) {
@@ -270,10 +306,10 @@ static void send_playlist(Conn *c, unsigned id) {
     next_scan:;
     }
     if (filterVars && nVars > 1) {
-      qsort(vars, (size_t)nVars, sizeof *vars, cmp_var_desc);
+      qsort(vars, (size_t)nVars, sizeof *vars, pinTop ? cmp_var_desc : cmp_var_saver);
       hasVars = 1;
-      fprintf(stderr, "[hproxy] pinned HLS master playlist to top quality (%lld px, %ld bps out of %d variants)\n",
-              vars[0].pixels, vars[0].bw, nVars);
+      fprintf(stderr, "[hproxy] HLS playlist (%s): %lld px, %ld bps first of %d adaptive variants\n",
+              pinTop ? "pinned max" : "data saver lighter-first", vars[0].pixels, vars[0].bw, nVars);
     } else {
       free(vars); vars = NULL;
     }
@@ -282,7 +318,6 @@ static void send_playlist(Conn *c, unsigned id) {
   for (char *ln = (char *)c->buf; ln && *ln; ) {
     char *nl = strchr(ln, '\n'); size_t L = nl ? (size_t)(nl - ln) : strlen(ln); size_t T = L; if (T && ln[T - 1] == '\r') T--;
     if (hasVars && T > 18 && !strncmp(ln, "#EXT-X-STREAM-INF:", 18)) {
-      /* Skip original variant tag + its URI line, and emit only the sorted top-resolution variants once */
       char *nxt = nl ? nl + 1 : NULL;
       while (nxt && *nxt) {
         char *nnl = strchr(nxt, '\n'); size_t nL = nnl ? (size_t)(nnl - nxt) : strlen(nxt); size_t nT = nL; if (nT && nxt[nT - 1] == '\r') nT--;
@@ -292,7 +327,7 @@ static void send_playlist(Conn *c, unsigned id) {
       if (!emittedVars) {
         emittedVars = 1;
         for (int i = 0; i < nVars; i++) {
-          if (bestPixels > 0 && vars[i].pixels < bestPixels) continue; /* drop all lower resolutions so TV cannot silently downgrade */
+          if (pinTop && bestPixels > 0 && vars[i].pixels < bestPixels) continue; /* pinTop locks resolution; Data Saver preserves adaptive fallbacks */
           PUT(vars[i].tag, vars[i].tagLen); PUT("\n", 1);
           char saveU = ((char *)vars[i].uri)[vars[i].uriLen]; ((char *)vars[i].uri)[vars[i].uriLen] = 0;
           OURS(vars[i].uri); PUT("\n", 1);

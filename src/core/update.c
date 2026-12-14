@@ -4,6 +4,7 @@
    the Channel waits for the new version's appinfo.json and opens the app again, since nothing else in this
    process survives the install. */
 #include "core/update.h"
+#include "core/update_pick.h"
 #include <math.h>
 #include "ui/glass.h"
 #include "core/app.h"
@@ -26,12 +27,18 @@
 #ifndef SB_APP_ID
 #define SB_APP_ID "tv.stremioorigin.app"
 #endif
+#ifndef SB_ALPHA_TAG
+#define SB_ALPHA_TAG "10.0.0-alpha.1"
+#endif
+#ifndef SB_ALPHA_REV
+#define SB_ALPHA_REV 1
+#endif
 
 #define UPD_GH "https://api.github.com/repos/slvjtr1/webos2/releases?per_page=30"
 #define UPD_MAN "https://slvjtr1.github.io/webos2/api/apps/" SB_APP_ID "/manifest.json"
-typedef struct { char ver[24], url[512], sha[72]; char notes[5][256]; int nnotes, beta; } Rel;
+typedef UpdRel Rel;
 static struct {
-  char cur[24], appinfo[1200]; int read; Rel avail; int has, state; char msg[240]; unsigned serial;
+  char cur[24], curTag[48], appinfo[1200]; int read, curAlphaRev; Rel avail; int has, state; char msg[240]; unsigned serial;
   int pill, pf; double hideAt, openAt; Tween pa, slide, dot; unsigned long job; int started;
   SGlass glass; unsigned shown, glassFor; double shownAt, goAt; /* the capsule's frosted glass, baked once each time it comes out */
   int kind; struct { char lb[128], badge[48]; void (*ok)(void); int pend; } n; /* kind 1: the other notice's capsule */
@@ -52,11 +59,17 @@ static void read_current(void) {
     cJSON_Delete(j);
   }
   { char w[1200], sh[1200]; snprintf(w, sizeof w, "%s/relaunch.wait", plat_data_dir()); snprintf(sh, sizeof sh, "%s/relaunch.sh", plat_data_dir()); if (access(w, F_OK)) unlink(sh); } /* the script that opened the app again after its update: done once it stops waiting */
+#ifdef SB_ULTIMATE
+  snprintf(U.curTag, sizeof U.curTag, "%s", SB_ALPHA_TAG);
+  U.curAlphaRev = SB_ALPHA_REV;
+  if (!U.cur[0]) snprintf(U.cur, sizeof U.cur, "10.0.0");
+#endif
   /* a remembered update that is now installed (or older) is forgotten */
   const char *uv = store_get("updVer", "");
   if (*uv && U.cur[0] && ver_cmp(uv, U.cur) <= 0) store_remove("updVer");
 }
 const char *update_current(void) { read_current(); return U.cur; }
+const char *update_alpha_tag(void) { read_current(); return U.curTag[0] ? U.curTag : SB_ALPHA_TAG; }
 const char *update_avail(void) { return U.has ? U.avail.ver : NULL; }
 int update_is_beta(void) { return U.has && U.avail.beta; }
 int update_note_count(void) { return U.has ? U.avail.nnotes : 0; }
@@ -65,51 +78,23 @@ int update_state(void) { return U.state; }
 const char *update_msg(void) { return U.msg; }
 unsigned update_serial(void) { return U.serial; }
 
-static int ver_cmp(const char *a, const char *b) {
-  for (int i = 0; i < 3; i++) { long x = a ? strtol(a, NULL, 10) : 0, y = b ? strtol(b, NULL, 10) : 0;
-    if (x != y) return x > y ? 1 : -1;
-    a = a ? strchr(a, '.') : NULL; if (a) a++; b = b ? strchr(b, '.') : NULL; if (b) b++; }
-  return 0;
-}
-static int ws(const char *s) { return *s == ' ' || *s == '\t' || *s == '\v' || *s == '\f' || *s == '\r' ? 1 : !strncmp(s, "\xc2\xa0", 2) ? 2 : 0; }
-/* the release's bullet points as plain text, the first five: /^\s*[-*•]\s+(.+)$/, then no **, __, ` and [text](link) -> text */
-static int notes_from(const char *md, char out[5][256]) {
-  int n = 0; if (!md) return 0;
-  for (const char *l = md; *l && n < 5;) {
-    const char *e = strchr(l, '\n'); size_t len = e ? (size_t)(e - l) : strlen(l); if (len && l[len - 1] == '\r') len--;
-    char line[1024]; if (len >= sizeof line) len = sizeof line - 1; memcpy(line, l, len); line[len] = 0;
-    l = e ? e + 1 : l + strlen(l);
-    char *p = line; int k; while ((k = ws(p))) p += k;
-    if (*p == '-' || *p == '*') p++; else if (!strncmp(p, "\xe2\x80\xa2", 3)) p += 3; else continue;
-    int nsp = 0; while ((k = ws(p))) { p += k; nsp++; } if (!nsp) continue;
-    if (!*p && nsp < 2) continue; /* (.+) needs a character: one of the spaces when nothing else follows */
-    char t[1024]; size_t o = 0;
-    for (const char *q = p; *q && o + 1 < sizeof t;) {
-      if (!strncmp(q, "**", 2) || !strncmp(q, "__", 2)) { q += 2; continue; }
-      if (*q == '`') { q++; continue; }
-      t[o++] = *q++; }
-    t[o] = 0;
-    char u[1024]; o = 0;
-    for (const char *q = t; *q && o + 1 < sizeof u;) {
-      if (*q == '[') { const char *c = q + 1; while (*c && *c != ']') c++;
-        if (*c == ']' && c > q + 1 && c[1] == '(') { const char *d = c + 2; while (*d && *d != ')') d++;
-          if (*d == ')') { size_t m = (size_t)(c - q - 1); if (o + m >= sizeof u) m = sizeof u - 1 - o; memcpy(u + o, q + 1, m); o += m; q = d + 1; continue; } } }
-      u[o++] = *q++; }
-    u[o] = 0;
-    char *s = u; while ((k = ws(s))) s += k; size_t sl = strlen(s); while (sl && (s[sl - 1] == ' ' || s[sl - 1] == '\t' || s[sl - 1] == '\r')) s[--sl] = 0;
-    snprintf(out[n++], 256, "%s", s);
-  }
-  return n;
-}
+static int ver_cmp(const char *a, const char *b) { return upd_ver_cmp(a, b); }
+static int parse_alpha_tag(const char *tag, int *maj, int *min, int *pat, int *arev) { return upd_parse_alpha_tag(tag, maj, min, pat, arev); }
+static int notes_from(const char *md, char out[5][256]) { return upd_notes_from(md, out); }
 static void pill_show(void);
 static double nextAt; static int forceCheck, pillPend; /* the next check while the app stays open; a check that skips the 6-hour rest; a notice that waits for the film to end */
 static int reached; /* the release list or the listing answered: finding nothing for this package then means nothing newer */
 static int lastSt; /* the list's HTTP answer (0: none), for the log when it could not be read */
 static void done(const Rel *best, int manual) {
   char at[32]; snprintf(at, sizeof at, "%.0f", now_ms()); store_set("updAt", at);
-  if (best && U.cur[0] && ver_cmp(best->ver, U.cur) > 0) {
+#ifdef SB_ULTIMATE
+  int newer = upd_is_newer(best, U.cur, U.curAlphaRev, 1);
+#else
+  int newer = upd_is_newer(best, U.cur, 0, 0);
+#endif
+  if (best && newer) {
     U.avail = *best; U.has = 1; U.state = UPD_AVAIL; store_set("updVer", best->ver);
-    fprintf(stderr, "[update] %s available (running %s)\n", best->ver, U.cur);
+    fprintf(stderr, "[update] %s available (running %s)\n", best->tag[0] ? best->tag : best->ver, U.curTag[0] ? U.curTag : U.cur);
     if (!manual) { if (player_open()) pillPend = 1; else pill_show(); } /* (never over a film: after it) */
   } else {
     int none = best || reached;
@@ -126,42 +111,39 @@ static void on_manifest(int st, const unsigned char *body, size_t len, void *ud)
   cJSON *v = cJSON_GetObjectItemCaseSensitive(m, "version"), *u = cJSON_GetObjectItemCaseSensitive(m, "ipkUrl"), *h = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(m, "ipkHash"), "sha256");
   if (cJSON_IsString(v) && cJSON_IsString(u) && cJSON_IsString(h) && *v->valuestring && *u->valuestring && *h->valuestring) {
     size_t ul = strlen(u->valuestring);
-    if (ul > 8 && !strcmp(u->valuestring + ul - 8, "_arm.ipk")) { /* the listing may name another build under the same id: only this package's kind */
-      ok = 1; snprintf(r.ver, sizeof r.ver, "%s", v->valuestring); snprintf(r.url, sizeof r.url, "%s", u->valuestring); snprintf(r.sha, sizeof r.sha, "%s", h->valuestring);
+    const char *slash = strrchr(u->valuestring, '/'), *fname = slash ? slash + 1 : u->valuestring;
+    if (ul > 8 && !strcmp(u->valuestring + ul - 8, "_arm.ipk") && !strncmp(fname, SB_APP_ID "_", strlen(SB_APP_ID) + 1)) {
+#ifdef SB_ULTIMATE
+      /* Manifest fallback accepted for Ultimate ONLY when explicitly carrying an Alpha tag */
+      cJSON *tg = cJSON_GetObjectItemCaseSensitive(m, "tag");
+      int tx = 0, ty = 0, tz = 0, ta = 0;
+      if (cJSON_IsString(tg) && parse_alpha_tag(tg->valuestring, &tx, &ty, &tz, &ta)) {
+        ok = 1; r.beta = 1; r.alphaRev = ta; snprintf(r.tag, sizeof r.tag, "%s", tg->valuestring);
+      }
+#else
+      ok = 1;
+#endif
+      if (ok) { snprintf(r.ver, sizeof r.ver, "%s", v->valuestring); snprintf(r.url, sizeof r.url, "%s", u->valuestring); snprintf(r.sha, sizeof r.sha, "%s", h->valuestring);
       cJSON *ns = cJSON_GetObjectItemCaseSensitive(m, "notes"), *x;
       if (cJSON_IsArray(ns)) { cJSON_ArrayForEach(x, ns) if (r.nnotes < 5 && cJSON_IsString(x)) snprintf(r.notes[r.nnotes++], 256, "%s", x->valuestring); }
-      else { cJSON *rn = cJSON_GetObjectItemCaseSensitive(m, "releaseNotes"); r.nnotes = notes_from(cJSON_IsString(rn) ? rn->valuestring : NULL, r.notes); } }
+      else { cJSON *rn = cJSON_GetObjectItemCaseSensitive(m, "releaseNotes"); r.nnotes = notes_from(cJSON_IsString(rn) ? rn->valuestring : NULL, r.notes); } } }
   }
   cJSON_Delete(m);
   done(ok ? &r : NULL, manual);
 }
-static int is_hex64(const char *s) { for (int i = 0; i < 64; i++) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0; return !s[64]; }
-static int beta_enabled(void) { return !strcmp(store_get("betaUpdates", "false"), "true"); }
+static int beta_enabled(void) {
+#ifdef SB_ULTIMATE
+  return !strcmp(store_get("alphaUpdates", "true"), "true");
+#else
+  return !strcmp(store_get("betaUpdates", "false"), "true");
+#endif
+}
 static Rel pick_release(cJSON *list, int beta) {
-  Rel best = {0};
-  int has = 0;
-  cJSON *r, *a;
-  const char *pre = SB_APP_ID "_"; size_t pl = strlen(pre);
-  cJSON *arr = cJSON_IsArray(list) ? list : NULL;
-  cJSON_ArrayForEach(r, arr) {
-    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "draft")) || !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(r, "prerelease"))) continue;
-    int preview = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "prerelease"));
-    if (preview && !beta) continue;
-    cJSON_ArrayForEach(a, cJSON_GetObjectItemCaseSensitive(r, "assets")) {
-      cJSON *nm = cJSON_GetObjectItemCaseSensitive(a, "name"), *dg = cJSON_GetObjectItemCaseSensitive(a, "digest"), *du = cJSON_GetObjectItemCaseSensitive(a, "browser_download_url");
-      if (!cJSON_IsString(nm) || !cJSON_IsString(dg) || !cJSON_IsString(du)) continue;
-      const char *n = nm->valuestring; int x, y, z, used = 0;
-      if (strncmp(n, pre, pl) || sscanf(n + pl, "%d.%d.%d%n", &x, &y, &z, &used) != 3 || strcmp(n + pl + used, "_arm.ipk")) continue; /* ^<appid>_(\d+\.\d+\.\d+)_arm\.ipk$ */
-      { const char *q = n + pl; for (int i = 0; i < used; i++) if (!((q[i] >= '0' && q[i] <= '9') || q[i] == '.')) used = -1; if (used < 0) continue; }
-      if (strncmp(dg->valuestring, "sha256:", 7) || !is_hex64(dg->valuestring + 7)) continue;
-      char ver[24]; snprintf(ver, sizeof ver, "%.*s", used, n + pl);
-      int cmp = ver_cmp(ver, best.ver);
-      if (has && (cmp < 0 || (!cmp && (preview || !best.beta)))) continue;
-      memset(&best, 0, sizeof best); has = 1; best.beta = preview; snprintf(best.ver, sizeof best.ver, "%s", ver); snprintf(best.url, sizeof best.url, "%s", du->valuestring); snprintf(best.sha, sizeof best.sha, "%s", dg->valuestring + 7);
-      cJSON *b = cJSON_GetObjectItemCaseSensitive(r, "body"); best.nnotes = notes_from(cJSON_IsString(b) ? b->valuestring : NULL, best.notes);
-    }
-  }
-  return best;
+#ifdef SB_ULTIMATE
+  return upd_pick_release(list, SB_APP_ID, beta, 1);
+#else
+  return upd_pick_release(list, SB_APP_ID, beta, 0);
+#endif
 }
 static void on_releases(int st, const unsigned char *body, size_t len, void *ud) {
   (void)len; int manual = (int)(size_t)ud; lastSt = st;

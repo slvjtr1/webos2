@@ -48,14 +48,30 @@ void splash_draw(void) {
   gfx_rect(0, 0, SB_W, SB_H, PAGE);
   if (signedAt > 0) { login_backdrop_draw(); login_loading_draw(signedAt, 1); gfx_opacity_pop(); return; } /* right after signing in: the same loading carries on, no mark */
   { float g = ease_apply(EASE_IN_OUT, t / 1.1f), sp = 1 + 0.9f * (1 - ease_apply(EASE_OUT, t / 1.6f)); /* the glows: from the middle out round their corners as the screen comes, then drifting round them */
-    orbs_step(&orbs, app_dt() * 2.2f, 0, sp, 2.2f); orbs_draw_col(&orbs, g, 0xb08cff, 0x7a4cf0); } /* (always the mark's purple, whatever the accent; their drift twice as quick here, the screen is short) */
+#ifdef SB_ULTIMATE
+    orbs_step(&orbs, app_dt() * 2.2f, 0, sp, 2.2f); orbs_draw_col(&orbs, g, 0xf59e0b, 0xe11d48);
+#else
+    orbs_step(&orbs, app_dt() * 2.2f, 0, sp, 2.2f); orbs_draw_col(&orbs, g, 0xb08cff, 0x7a4cf0);
+#endif
+  } /* (always the mark's signature, whatever the accent; their drift twice as quick here, the screen is short) */
   float k = ease_apply(EASE_OUT, (t - 0.05f) / 0.7f), kp = ease_apply(EASE_OUT, (t - 0.3f) / 0.5f), kt = ease_apply(EASE_OUT, (t - 0.45f) / 0.7f);
   float s = 0.96f + 0.04f * k;
   if (gone) { s = outS + (1.05f - outS) * lv; } else outS = s;
   gfx_scale_push(s, s, cx, cy);
+#ifdef SB_ULTIMATE
+  gfx_opacity_push(k); gfx_rrect_v(cx - R, cy - R, 2 * R, 2 * R, R, RGB(0xf5, 0x9e, 0x0b), RGB(0xb4, 0x20, 0x45)); gfx_rrect_v(cx - R, cy - R, 2 * R, 2 * R, R, WHITE_A(34), WHITE_A(0)); gfx_opacity_pop();
+#else
   gfx_opacity_push(k); gfx_rrect_v(cx - R, cy - R, 2 * R, 2 * R, R, RGB(0x6a, 0x45, 0xe0), RGB(0x2f, 0x1a, 0x9e)); gfx_rrect_v(cx - R, cy - R, 2 * R, 2 * R, R, WHITE_A(26), WHITE_A(0)); /* (its light from the top, inside the circle) */ gfx_opacity_pop();
+#endif
   { float S = 2 * R * 512 / 264.0f; gfx_opacity_push(kp); icon_draw("o_play", cx - S * 256 / 512 + 6 * (1 - kp), cy - S * 226 / 512, S, WHITE_A(255)); gfx_opacity_pop(); }
   gfx_scale_pop();
-  gfx_opacity_push(kt); text_draw("ORIGIN", cx + 10, cy + R + 56 + 8 * (1 - kt), 40, 700, WHITE_A(240), 20 - 6 * kt, 0, ALIGN_CENTER); gfx_opacity_pop();
+  gfx_opacity_push(kt); text_draw("ORIGIN", cx + 10, cy + R + 56 + 8 * (1 - kt), 40, 700, WHITE_A(240), 20 - 6 * kt, 0, ALIGN_CENTER);
+#ifdef SB_ULTIMATE
+  { const char *badge = "ULTIMATE  \xc2\xb7  ALPHA 10.0.0";
+    float bw = 44 + text_width(badge, 20, 800, 1.4f), bh = 38, bx = cx - bw / 2, by = cy + R + 124 + 8 * (1 - kt);
+    gfx_rrect(bx, by, bw, bh, bh / 2, RGBA(245, 158, 11, 36)); gfx_ring(bx, by, bw, bh, bh / 2, 1.5f, RGBA(245, 158, 11, 190));
+    text_draw(badge, cx, by + bh / 2 - text_line_height(20) / 2.0f, 20, 800, RGB(0xfb, 0xbf, 0x24), 1.4f, 0, ALIGN_CENTER); }
+#endif
+  gfx_opacity_pop();
   gfx_opacity_pop();
 }

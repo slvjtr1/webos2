@@ -1,5 +1,6 @@
 #include "platform/plat.h"
 #include "core/store.h"
+#include "core/storage_budget.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,12 +28,22 @@ static char *read_all(const char *p, size_t *len) {
   char *b = malloc((size_t)n + 1); if (!b) { fclose(f); return NULL; }
   size_t got = n ? fread(b, 1, (size_t)n, f) : 0; fclose(f); b[got] = 0; if (len) *len = got; return b;
 }
+static int is_cache_path(const char *p);
 static int write_all(const char *p, const void *data, size_t len) {
+  int cat = is_cache_path(p) ? SB_BUD_CACHE : SB_BUD_DATA;
+  long long oldSz = 0; struct stat st;
+  if (!stat(p, &st) && S_ISREG(st.st_mode)) oldSz = (long long)st.st_size;
+  if (!budget_reserve(cat, (long long)len, p)) {
+    if (cat == SB_BUD_CACHE) return 0; /* non-critical cache write cleanly skipped under hard cap */
+  }
   static unsigned seq; char tmp[1240]; snprintf(tmp, sizeof tmp, "%s.%u.tmp", p, __sync_add_and_fetch(&seq, 1)); /* the writer thread and the exit flush never share one */
-  FILE *f = fopen(tmp, "wb"); if (!f) return 0;
-  size_t w = fwrite(data, 1, len, f); fclose(f);
-  if (w != len) { remove(tmp); return 0; }
-  return rename(tmp, p) == 0;
+  FILE *f = fopen(tmp, "wb"); if (!f) { budget_release(cat, (long long)len, 0); return 0; }
+  size_t w = fwrite(data, 1, len, f); int fc = fclose(f);
+  if (w != len || fc != 0) { remove(tmp); budget_release(cat, (long long)len, 0); return 0; }
+  int ok = rename(tmp, p) == 0;
+  if (!ok) remove(tmp);
+  budget_release(cat, (long long)len, ok ? (long long)len - oldSz : 0);
+  return ok;
 }
 void store_init(const char *dataDir) {
   snprintf(dir, sizeof dir, "%s", dataDir); snprintf(path, sizeof path, "%s/state.json", dir); snprintf(R.path, sizeof R.path, "%s", path);
@@ -177,10 +188,12 @@ static void *prune_run(void *a) { (void)a; plat_thread_background(15);
     if (n == cap) { int nc = cap * 2; CEnt *ne = realloc(e, (size_t)nc * sizeof *e); if (!ne) break; e = ne; cap = nc; }
     snprintf(e[n].name, sizeof e[n].name, "%s", de->d_name); e[n].at = st.st_atime > st.st_mtime ? st.st_atime : st.st_mtime; e[n].size = st.st_size; total += st.st_size; n++; }
   closedir(dd);
-  { /* the cap, as the reference app keeps it: 15% of what the cache could take (the space free and its own), 32 MB at
-       least (a nearly full TV still keeps Home's pictures), never more than asked; the disk never left under 16 MB */
+  { /* Dynamic budget-aware cache cap: bounded both by askBytes, 15% of free, and unified 500 MB ceiling */
     struct statvfs v; long long fr = -1; if (!statvfs(d, &v)) fr = (long long)v.f_bavail * (long long)v.f_frsize;
-    if (fr >= 0) { long long c = (fr + total) * 15 / 100; if (c < 32LL << 20) c = 32LL << 20; if (askBytes > 0 && c > askBytes) c = askBytes; if (fr < 16LL << 20) { long long sh = total - ((16LL << 20) - fr); c = sh < (8LL << 20) ? (8LL << 20) : sh < c ? sh : c; } capBytes = (long)c; } }
+    long long budAvail = budget_available_for(SB_BUD_CACHE, 1) + total;
+    if (fr >= 0) { long long c = (fr + total) * 15 / 100; if (c < 32LL << 20) c = 32LL << 20; if (askBytes > 0 && c > askBytes) c = askBytes; if (fr < 16LL << 20) { long long sh = total - ((16LL << 20) - fr); c = sh < (8LL << 20) ? (8LL << 20) : sh < c ? sh : c; }
+      if (budAvail < c) c = budAvail;
+      capBytes = (long)c; } else if (budAvail < capBytes) capBytes = (long)budAvail; }
   if (total > capBytes) { qsort(e, n, sizeof *e, cent_cmp); long goal = capBytes * 3 / 4; int del = 0, kept = 0;
     for (int i = 0; i < n && total > goal; i++) { if (is_protected(e[i].name)) { kept++; continue; } /* (on screen: kept) */ char p[1200]; snprintf(p, sizeof p, "%s/%s", d, e[i].name); if (!remove(p)) { total -= e[i].size; del++; } }
     if (kept) fprintf(stderr, "[cache] %d pictures on screen kept\n", kept);
@@ -190,6 +203,7 @@ static void *prune_run(void *a) { (void)a; plat_thread_background(15);
 }
 /* the cap: what was asked, and never more than a quarter of the space left (a nearly full TV keeps a small cache, never fills the disk) */
 void cache_prune_start(int capMb) { askBytes = capBytes = (long)capMb * 1024 * 1024; /* (the real cap: worked out at each prune, prune_run) */
+  budget_set_prot_cb(is_protected);
   { struct statvfs v; char d[1100]; snprintf(d, sizeof d, "%s", dir); if (!statvfs(d, &v)) { long long fr = (long long)v.f_bavail * (long long)v.f_frsize, q = fr * 15 / 100; if (q < 32LL << 20) q = 32LL << 20; if (q < capBytes) capBytes = (long)q; fprintf(stderr, "[cache] %lld MB free: the cache kept under %ld MB\n", fr >> 20, capBytes >> 20); } }
   pthread_t t; if (!pthread_create(&t, NULL, prune_run, NULL)) pthread_detach(t); }
 static int is_cache_path(const char *p) { return strstr(p, "/cache/") != NULL; }

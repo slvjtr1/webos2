@@ -21,5 +21,6 @@ int  p2p_moved_recently(void);                  /* the window changed place in t
 void p2p_pump(void);
 void p2p_connections_changed(void);              /* Settings > Playback > Torrent connections changed: applied at once */
 void p2p_shutdown(void);                        /* at exit: the engine stops (a few seconds at most) and its window files go */                            /* once per frame */
+int  p2p_budget_blocked(void);                  /* 1 when minimum torrent window would exceed unified 500 MB storage cap */
 void p2p_storage_ctx(void); /* "[ctx] storage": the USB drive and the torrent window, for the reports (on a change) */
 #endif

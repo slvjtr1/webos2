@@ -18,4 +18,6 @@ void voice_stop(void);
 int voice_wants(void *session, int track);
 void voice_feed(void *session, int track, double time, const unsigned char *bytes, long n);
 int voice_take(VoiceWindow *out);
+/* Transfers decoded 16 kHz mono float32 PCM captured alongside the window (caller free()s *pcm16k_out). Returns 1 if available. */
+int voice_take_audio(double *start_s, float **pcm16k_out, int *n_samples_out);
 #endif

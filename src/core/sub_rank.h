@@ -51,12 +51,25 @@ static inline float name_score(const char *file, const char *rel) {
   float score = release_score(file, rel);
   return score < 0 ? 0 : score;
 }
+static inline int sub_is_commentary(const char *s) {
+  if (!s || !*s) return 0;
+  char w[48][24]; int n = name_words(s, w, 48);
+  for (int i = 0; i < n; i++) {
+    if (!strcmp(w[i], "commentary") || !strcmp(w[i], "comm") ||
+        !strcmp(w[i], "director") || !strcmp(w[i], "directors") ||
+        !strcmp(w[i], "descriptive")) return 1;
+  }
+  return 0;
+}
 /* Input is already filtered to the requested language. A file match is
    evidence of the release, never a claim that timing was verified. */
 static inline int sub_rank(const SubEntry *e, const char *file, double fps,
                            int preferred, int variant, int forcedOnly) {
   if (!e->url[0] || (forcedOnly && !e->forced)) return -1;
   const char *rel = e->rel[0] ? e->rel : e->label;
+  if (sub_is_commentary(e->rel) || sub_is_commentary(e->label)) {
+    if (!sub_is_commentary(file)) return -1;
+  }
   float confidence = release_score(file, rel);
   if (confidence < 0) return -1;
   int source = rel_kind(file), sub = rel_kind(rel);

@@ -17,7 +17,13 @@ int hproxy_hls_url(const char *url, const char *reqHdrs, const char *respHdrs, i
 typedef struct { void *(*open)(void *ud, long long at); void (*feed)(void *st, const unsigned char *p, long n); void (*close)(void *st); void (*ref)(void *ud, int d); } HpTapOps;
 int  hproxy_tap_url(const char *url, const HpTapOps *ops, void *ud, char *out, size_t cap); /* 0: no proxy (out = url) */
 void hproxy_smart_cache(int enabled, int saver, double mbps);
-int hproxy_cache_bytes(const char *localUrl);
+int  hproxy_cache_bytes(const char *localUrl);
+double    hproxy_rx_bps(void);
+long long hproxy_session_rx_bytes(void);
+void      hproxy_prioritize_video(int busy);
+int       hproxy_video_busy(void);
+void      hproxy_note_seek(void);
+unsigned  hproxy_seek_epoch(void);
 void hproxy_tap_set(const char *localUrl, const HpTapOps *ops, void *ud); /* the tap given (or replaced) later: the address made before its ud existed */
 void hproxy_tap_off(const char *localUrl);                    /* the tap let go (its ud released); the address still relays */
 

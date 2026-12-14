@@ -1,6 +1,8 @@
 /* Manual-only audio probe. Read compressed packets already passing the
    Matroska relay. No microphone, second stream, storage or web service. */
 #include "core/voicesync.h"
+#include "core/sbdts.h"
+#include "core/sub_smart.h"
 #include "platform/plat.h"
 #include <pthread.h>
 #include <string.h>
@@ -16,6 +18,9 @@ typedef struct {
   int count;
   unsigned size[MAX_PACKETS], used;
   double first, last;
+  char codec[32];
+  unsigned char extra[256];
+  int extraLen;
   char caps[320];
   unsigned char data[];
 } Batch;
@@ -26,14 +31,104 @@ static struct {
   int track, ready, busy;
   unsigned generation;
   double after;
+  char codec[32];
+  unsigned char extra[256];
+  int extraLen;
   char caps[320];
   Batch *batch;
   VoiceWindow window;
+  float *pcm16k;
+  int npcm16k;
+  double pcmStart;
 } V;
 
-/* GStreamer is optional on webOS. Only load its public API for a requested
-   sync and accept a result only if the decoded duration matches the file. */
-static int decode(Batch *b, VoiceWindow *out) {
+static const sbd_aud_api *load_sbd_aud(void) {
+  static const sbd_aud_api *cached = NULL;
+  static int tried = 0;
+  if (tried) return cached;
+  tried = 1;
+  char *base = SDL_GetBasePath();
+  char p[512];
+  void *h = NULL;
+  if (base && *base) {
+    snprintf(p, sizeof p, "%slibsbdts.so", base);
+    h = dlopen(p, RTLD_LAZY | RTLD_LOCAL);
+  }
+  SDL_free(base);
+  if (!h) h = dlopen("libsbdts.so", RTLD_LAZY | RTLD_LOCAL);
+  if (!h) return NULL;
+  const sbd_aud_api *(*get)(void) = (const sbd_aud_api *(*)(void))(uintptr_t)dlsym(h, "sbd_aud_get");
+  if (!get) return NULL;
+  const sbd_aud_api *a = get();
+  if (a && a->api && a->api() == SBD_AUD_VERSION) cached = a;
+  return cached;
+}
+
+static void fill_rms_bins_16k(const float *pcm, int nsamp, double start_s, VoiceWindow *out) {
+  memset(out, 0, sizeof *out);
+  out->start = start_s;
+  int nb = nsamp / 800; /* 50 ms at 16 kHz = 800 samples */
+  if (nb > VOICE_BINS) nb = VOICE_BINS;
+  for (int b = 0; b < nb; b++) {
+    int16_t tmp[400];
+    const float *src = pcm + b * 800;
+    for (int i = 0; i < 400; i++) {
+      float v = 0.5f * (src[i * 2] + src[i * 2 + 1]) * 32767.0f;
+      if (v > 32767.0f) v = 32767.0f;
+      if (v < -32768.0f) v = -32768.0f;
+      tmp[i] = (int16_t)v;
+    }
+    out->energy[b] = voice_energy(tmp);
+  }
+  out->n = nb;
+}
+
+static int decode_sbd(Batch *b, VoiceWindow *out, float **pcm_out, int *nsamp_out) {
+  const sbd_aud_api *aud = load_sbd_aud();
+  if (!aud || !b->codec[0]) return 0;
+  void *dec = aud->open(b->codec, b->extraLen ? b->extra : NULL, b->extraLen, 0, 48000);
+  if (!dec) return 0;
+
+  int max_samp = 30 * SBA_SAMPLE_RATE;
+  float *pcm = (float *)malloc((size_t)max_samp * sizeof *pcm);
+  if (!pcm) { aud->close(dec); return 0; }
+
+  int got = 0;
+  size_t off = 0;
+  for (int i = 0; i < b->count && got < max_samp; i++) {
+    if (b->generation != __atomic_load_n(&V.generation, __ATOMIC_RELAXED)) {
+      free(pcm); aud->close(dec); return 0;
+    }
+    int r = aud->decode(dec, b->data + off, (int)b->size[i], pcm + got, max_samp - got);
+    if (r > 0) got += r;
+    off += b->size[i];
+  }
+  aud->close(dec);
+
+  double dur_got = (double)got / SBA_SAMPLE_RATE;
+  double dur_exp = b->last - b->first;
+  if (got < 8 * SBA_SAMPLE_RATE || fabs(dur_got - dur_exp) > 0.35) {
+    free(pcm);
+    return 0;
+  }
+
+  SmartVadStats st;
+  if (smart_vad_available() && smart_vad_analyze(pcm, got, b->first, out, NULL, 0, &st) >= 0 && out->n > 0) {
+    /* real Silero VAD bins populated */
+  } else {
+    fill_rms_bins_16k(pcm, got, b->first, out);
+  }
+  *pcm_out = pcm;
+  *nsamp_out = got;
+  return out->n >= 160;
+}
+
+/* GStreamer fallback if libsbdts sbd_aud_get is absent. */
+static int decode(Batch *b, VoiceWindow *out, float **pcm_out, int *nsamp_out) {
+  *pcm_out = NULL;
+  *nsamp_out = 0;
+  if (decode_sbd(b, out, pcm_out, nsamp_out)) return 1;
+  if (!b->caps[0]) return 0;
   static void *gst, *app; /* serialized by V.busy */
   if (!gst) gst = dlopen("libgstreamer-1.0.so.0", RTLD_NOW | RTLD_LOCAL);
   if (!app) app = dlopen("libgstapp-1.0.so.0", RTLD_NOW | RTLD_LOCAL);
@@ -62,6 +157,9 @@ static int decode(Batch *b, VoiceWindow *out) {
   if (!pipe) return 0;
   void *src = gst_bin_get_by_name(pipe, "input"), *sink = gst_bin_get_by_name(pipe, "output");
   int ok = 0;
+  int max_16k = VOICE_BINS * 800;
+  float *pcm = NULL;
+  int got_16k = 0;
   if (!src || !sink || !gst_element_set_state(pipe, 4)) goto done;
   size_t off = 0;
   for (int i = 0; i < b->count; ++i) {
@@ -75,6 +173,7 @@ static int decode(Batch *b, VoiceWindow *out) {
   }
   if (gst_app_src_end_of_stream(src)) goto done;
   int16_t frame[400]; size_t have = 0;
+  pcm = malloc((size_t)max_16k * sizeof *pcm);
   out->start = b->first;
   for (int i = 0; i < 3500 && out->n < VOICE_BINS; ++i) {
     if (b->generation != __atomic_load_n(&V.generation, __ATOMIC_RELAXED)) goto done;
@@ -85,12 +184,23 @@ static int decode(Batch *b, VoiceWindow *out) {
     while (buf && out->n < VOICE_BINS &&
            (n = gst_buffer_extract(buf, pos, (unsigned char *)frame + have, sizeof frame - have))) {
       pos += n; have += n;
-      if (have == sizeof frame) { out->energy[out->n++] = voice_energy(frame); have = 0; }
+      if (have == sizeof frame) {
+        out->energy[out->n++] = voice_energy(frame);
+        if (pcm && got_16k + 800 <= max_16k)
+          got_16k += smart_resample_s16_to_16k(frame, 400, 8000, 1, pcm + got_16k, max_16k - got_16k);
+        have = 0;
+      }
     }
     gst_mini_object_unref(sample);
   }
   ok = out->n >= 400 && fabs(out->n*.05 - (b->last - b->first)) < .15;
+  if (ok && pcm && got_16k > 0) {
+    SmartVadStats st;
+    if (smart_vad_available()) (void)smart_vad_analyze(pcm, got_16k, b->first, out, NULL, 0, &st);
+    *pcm_out = pcm; *nsamp_out = got_16k; pcm = NULL;
+  }
 done:
+  free(pcm);
   /* Release all pipeline references before allowing another probe. */
   gst_element_set_state(pipe, 1);
   if (sink) gst_object_unref(sink);
@@ -106,14 +216,24 @@ static void *worker(void *arg) {
   Batch *b = arg;
   plat_thread_background(8);
   VoiceWindow w = {0};
-  int ok = decode(b, &w);
+  float *pcm = NULL;
+  int npcm = 0;
+  int ok = decode(b, &w, &pcm, &npcm);
   pthread_mutex_lock(&lock);
   V.busy = 0;
-  if (b->generation == V.generation) {
-    if (ok) { V.window = w; V.ready = 1; }
-    else { V.session = NULL; __atomic_store_n(&activeTrack, 0, __ATOMIC_RELAXED); }
+  if (b->generation == V.generation && ok) {
+    V.window = w; V.ready = 1;
+    free(V.pcm16k);
+    V.pcm16k = pcm;
+    V.npcm16k = npcm;
+    V.pcmStart = b->first;
+    pcm = NULL;
+  } else if (b->generation == V.generation) {
+    V.session = NULL;
+    __atomic_store_n(&activeTrack, 0, __ATOMIC_RELAXED);
   }
   pthread_mutex_unlock(&lock);
+  free(pcm);
   free(b);
   return NULL;
 }
@@ -124,6 +244,7 @@ void voice_stop(void) {
   __atomic_store_n(&activeTrack, 0, __ATOMIC_RELAXED);
   V.session = NULL; V.ready = 0;
   free(V.batch); V.batch = NULL;
+  free(V.pcm16k); V.pcm16k = NULL; V.npcm16k = 0;
   pthread_mutex_unlock(&lock);
 }
 
@@ -137,9 +258,20 @@ void voice_start(void *session, int track, const char *codec, const unsigned cha
   else if (!strncmp(codec, "A_AAC", 5) && extra && len > 0 && len <= 64) {
     strcpy(caps, "audio/mpeg,mpegversion=4,stream-format=raw,framed=true,codec_data=(buffer)");
     for (int i = 0; i < len; i++) snprintf(caps + strlen(caps), 3, "%02x", extra[i]);
-  } else return;
+  }
+  int sbd_ok = (!strcmp(codec, "A_TRUEHD") || !strcmp(codec, "A_MLP") ||
+                !strcmp(codec, "A_OPUS") || !strcmp(codec, "A_VORBIS") ||
+                !strcmp(codec, "A_FLAC") || !strcmp(codec, "A_MPEG/L2") ||
+                !strncmp(codec, "A_AAC", 5) || !strcmp(codec, "A_AC3") ||
+                !strcmp(codec, "A_EAC3") || !strncmp(codec, "A_DTS", 5) ||
+                !strcmp(codec, "A_MPEG/L3"));
+  if (!caps[0] && (!sbd_ok || !load_sbd_aud())) return;
+
   pthread_mutex_lock(&lock);
   V.session = session; V.track = track; V.after = now - 2;
+  snprintf(V.codec, sizeof V.codec, "%s", codec ? codec : "");
+  V.extraLen = (extra && len > 0 && len <= (int)sizeof V.extra) ? len : 0;
+  if (V.extraLen > 0) memcpy(V.extra, extra, (size_t)V.extraLen);
   strcpy(V.caps, caps);
   __atomic_store_n(&activeTrack, track, __ATOMIC_RELAXED);
   pthread_mutex_unlock(&lock);
@@ -163,6 +295,9 @@ void voice_feed(void *session, int track, double t, const unsigned char *p, long
     if (!V.batch) { V.session = NULL; goto done; }
     V.batch->count = V.batch->used = 0;
     V.batch->generation = V.generation;
+    snprintf(V.batch->codec, sizeof V.batch->codec, "%s", V.codec);
+    V.batch->extraLen = V.extraLen;
+    if (V.extraLen > 0) memcpy(V.batch->extra, V.extra, (size_t)V.extraLen);
     strcpy(V.batch->caps, V.caps);
   }
   Batch *b = V.batch;
@@ -191,4 +326,19 @@ int voice_take(VoiceWindow *out) {
   if (ready) { *out = V.window; V.ready = 0; }
   pthread_mutex_unlock(&lock);
   return ready;
+}
+int voice_take_audio(double *start_s, float **pcm16k_out, int *n_samples_out) {
+  if (!pcm16k_out || !n_samples_out) return 0;
+  *pcm16k_out = NULL; *n_samples_out = 0;
+  pthread_mutex_lock(&lock);
+  int has = V.pcm16k != NULL && V.npcm16k > 0;
+  if (has) {
+    if (start_s) *start_s = V.pcmStart;
+    *pcm16k_out = V.pcm16k;
+    *n_samples_out = V.npcm16k;
+    V.pcm16k = NULL;
+    V.npcm16k = 0;
+  }
+  pthread_mutex_unlock(&lock);
+  return has;
 }

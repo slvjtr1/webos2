@@ -107,7 +107,7 @@ static int lookList, openLookList; /* Appearance as the plain list (else two row
 #define NCAT 12
 #define MAXROWS 48
 static Setting profS[PROF_MAX + 2]; /* Profiles: each one (its editor), Add, Ask at start (screens/whos.c) */
-static Setting lookAcc, lookB[4], playBase[20], playS[16], audS[6], lookS[10], langS[44], langOpt, keyS[4], traktS[6], addonS[40], acctS[1], supS[10];
+static Setting lookAcc, lookB[4], playBase[21], playS[16], audS[6], lookS[10], langS[44], langOpt, keyS[4], traktS[6], addonS[40], acctS[1], supS[10];
 static Cat cats[NCAT]; static int ncat;
 static int cat_of(const Setting *opts) { for (int i = 0; i < ncat; i++) if (cats[i].opts == opts) return i; return -1; } /* a page by its rows (its place moves as pages come and go) */ /* (Keys leaves when this build carries every key) */
 
@@ -232,7 +232,11 @@ static int about_opts(void) {
   int n = 0; const char *av = update_avail(); int st = update_state(); aboutSeen = update_serial();
   /* the rows say what they do and no more: only the support row has words under it (an install says how it goes, while it goes) */
   if (welcome_support_url()[0]) set_act(&supS[n++], "__support", "Support the project / Request a feature", "Your support keeps it going, and feature requests are welcome there. A star helps others find it"); /* first (owner, 2026-11-25): its codes in view, the panel's room; the rows after it by scrolling */
+#ifdef SB_ULTIMATE
+  set_s(&supS[n++], "alphaUpdates", "Receive Ultimate Alpha updates", "Checks only Ultimate Alpha releases (tv.stremioorigin.ultimate). Choose Install to download through Homebrew Channel", OO, 2, "true");
+#else
   set_s(&supS[n++], "betaUpdates", "Receive beta updates", "Include prereleases in update checks. Choose Install to download through Homebrew Channel", OO, 2, "false");
+#endif
   if (av) { Setting *s = &supS[n++]; set_act(s, "__upd", st == UPD_INSTALLING ? T1("Installing version {v}…", "v", av) : T1(update_is_beta() ? "Install beta {v}" : "Install version {v}", "v", av), update_msg()); s->raw = 1; }
   { Setting *s = &supS[n++]; set_act(s, "__check", T("Check for updates"), ""); s->raw = 1; } /* (its answer comes as a toast) */
   set_act(&supS[n++], "__logs", "Report a bug / Share logs", "");
@@ -256,6 +260,7 @@ static void play_layout(void) {
   int on = strcmp(store_get("bgTrailer", "true"), "false") != 0, n = 0;
   playS[n++] = playBase[19];
   playS[n++] = playBase[4];
+  playS[n++] = playBase[20];
   if (best_on()) playS[n++] = playBase[18];
   if (best_on() && !home_rows_only()) playS[n++] = playBase[15]; /* (Play from Home: under the best stream, while it is on) */ playS[n++] = playBase[1]; playS[n++] = playBase[16]; playS[n++] = playBase[17]; /* (picture size, the next episode card and skip intro: in the Player studio, its row above) */ { const TvCaps *tc = best_caps(); if (tc && tc->dv) playS[n++] = playBase[7]; }
   playS[n++] = playBase[13]; /* torrents: how they connect, where they download, then their USB cache, last */
@@ -294,6 +299,7 @@ static void build(void) {
   set_s(&playBase[3], "bgTrailer", "Trailers on Home", "A title's trailer plays once you rest on it a moment", OO, 2, look_def("bgTrailer"));
   set_s(&lookB[3], "trailerPlace", "Where", "Behind Home fills the screen; In the poster grows the poster you rest on", TRP, 2, look_def("trailerPlace")); lookB[3].sub = 1;
   set_s(&playBase[4], "autoBest", "Play the best stream automatically", "", OO, 2, "false");
+  set_act(&playBase[20], "__retestSpeed", "Re-measure internet speed", "Run a fresh connection speed test (kept 7 days on success)");
   set_s(&playBase[18], "sourceStart", "Source selection", "Quick start can play a suitable full-resolution direct stream while slower addons are still responding", START_MODE, 2, "quick");
   set_s(&playBase[16], "maxQuality", "Stream quality", "Data saver prefers smaller files and uses a rolling memory buffer for direct playback", MQ, 4, "smart");
   set_s(&playBase[17], "sourceFilter", "Source filter", "Ranks automatic picks by detail, restoration or SDR. TV picture settings stay unchanged", FILTERS, 4, "natural");
@@ -405,7 +411,7 @@ int settings_apply_pref(const char *k, const char *v) {
   if (!strcmp(k, "p2pTcpOnly")) p2p_connections_changed();
   if (!strcmp(k, "bgTrailer") || !strcmp(k, "seekPreviews") || !strcmp(k, "uiSound")) play_layout();
   if (!strcmp(k, "playFromHome")) board_invalidate();
-  if (!strcmp(k, "betaUpdates")) update_channel_changed();
+  if (!strcmp(k, "betaUpdates") || !strcmp(k, "alphaUpdates")) update_channel_changed();
   if (!strcmp(k, "accent")) accent_apply();
   return 1;
 }
@@ -434,7 +440,7 @@ static void set_val(Setting *o, const char *v, int dir) {
   if (!strncmp(o->k, "adOn_", 5)) { extern void board_addons_changed(void); board_addons_changed(); int ac = cat_of(addonS); if (ac >= 0) cats[ac].n = addon_opts(); return; } /* an addon on/off here: rows, metadata and streams follow */
   if (!strcmp(o->k, "bingeWatch")) store_set("enableNextVideo", v);
   if (!strcmp(o->k, "p2pTcpOnly")) p2p_connections_changed();
-  if (!strcmp(o->k, "betaUpdates")) update_channel_changed();
+  if (!strcmp(o->k, "betaUpdates") || !strcmp(o->k, "alphaUpdates")) update_channel_changed();
   if (!strcmp(o->k, "accent")) accent_apply();
   /* only the row changes: a value slides in from the side pressed */
   if (S.idx < MAXROWS && !is_switch(o)) { RowA *r = &S.ra[S.idx]; r->vAt = app_now(); r->vDir = dir; }
@@ -616,6 +622,7 @@ static int key(int k) {
       if (!strncmp(op->k, "__prof:", 7)) { int i = (int)(op - cat->opts); if (i >= 0 && i < PROF_MAX + 2 && pcFd[i] > 0) whos_edit_from(op->k + 7, pcFx[i], pcFy[i], pcFd[i]); else whos_edit(op->k + 7); return 1; }
       if (!strcmp(op->k, "__profAdd")) { whos_edit(NULL); return 1; }
       if (!strcmp(op->k, "__lookList")) { lookList = 1; play_layout(); S.idx = 0; S.dirty = 1; return 1; } /* the plain list, in place (Back: the two rows again) */
+      if (!strcmp(op->k, "__retestSpeed")) { if (!best_speed_busy()) { best_caps_probe(NULL, NULL); best_speed_run(on_speed, NULL); } return 1; }
       if (!strcmp(op->k, "__pstudio")) { pstudio_open(PSTUDIO_SUBS); return 1; } /* over Settings, on this page's stop; closing: this row again */
       if (!strcmp(op->k, "__homeEdit")) { resumeAt.on = 1; resumeAt.cat = S.cat; resumeAt.idx = S.idx; homeedit_open_home(); return 1; }
       if (!strcmp(op->k, "__traktUnlink")) { scrobble_unlink(); board_invalidate(); trakt_relayout(); toast(T("Trakt is disconnected"), 2000, NULL); return 1; }
@@ -959,25 +966,65 @@ static void preview_look(float x, float y, float w, float h) {
 static float about_hd(void) { float b = text_line_height(46) + 4 + text_line_height(28) + 14 + 16 + text_line_height(26); return b > AB_ICO ? b : AB_ICO; } /* the head: icon and words, centred */
 static float about_h(void) {
   static float h; static unsigned ser = ~0u; static const char *lang; if (ser == update_serial() && lang == i18n_lang()) return h; /* measured once per change, not per frame */
-  ser = update_serial(); lang = i18n_lang(); int n = update_note_count(); h = 28 + about_hd() + 28; if (n) { h += 22 + 20 + text_line_height(26) + 12; for (int i = 0; i < n; i++) h += text_wrap_count(update_note(i), CLW - 60 - 24, 3, 26, 400, 0) * 34 + 8; } return h; }
+  ser = update_serial(); lang = i18n_lang(); int n = update_note_count(); h = 28 + about_hd() + 28;
+#ifdef SB_ULTIMATE
+  { extern const char *alpha_warn_ar_text(void), *alpha_warn_en_text(void), *alpha_warn_cloud_note(void);
+    const char *w = app_rtl() ? alpha_warn_ar_text() : alpha_warn_en_text();
+    int nw = text_wrap_count(w, CLW - 84, 5, 21, 500, 0), nc = text_wrap_count(alpha_warn_cloud_note(), CLW - 84, 3, 19, 400, 0);
+    h += 18 + nw * 29.0f + 10 + nc * 26.0f + 18; }
+#endif
+  if (n) { h += 22 + 20 + text_line_height(26) + 12; for (int i = 0; i < n; i++) h += text_wrap_count(update_note(i), CLW - 60 - 24, 3, 26, 400, 0) * 34 + 8; } return h; }
 static void wn_focus(int a, int b) { (void)a; (void)b; S.zone = 1; wnBtn = 1; }
 static void wn_act(int a, int b) { (void)a; (void)b; welcome_show_whatsnew(); }
 static void preview_about(float x, float y, float w) {
   int rtl = app_rtl(), al = rtl ? ALIGN_RIGHT : ALIGN_LEFT; float h = about_h(); const char *av = update_avail(); int st = update_state();
   gfx_rrect(x, y, w, h, 18, RGB(0x1c, 0x1a, 0x24));
-  static char icon[1100]; if (!icon[0]) snprintf(icon, sizeof icon, "file://%s/icon.png", plat_asset_dir());
+  static char icon[1100]; if (!icon[0]) snprintf(icon, sizeof icon, "file://%s/%s", plat_asset_dir(),
+#ifdef SB_ULTIMATE
+    "ultimate/icon.png"
+#else
+    "icon.png"
+#endif
+  );
   float ix = rtl ? x + w - 30 - AB_ICO : x + 30, asp; GLuint t = img_get(icon, 256, 256, &asp); if (t) gfx_image(t, ix, y + 28 + (about_hd() - AB_ICO) / 2, AB_ICO, AB_ICO, 0, WHITE_A(255), 0, 0, 1, 1);
+#ifdef SB_ULTIMATE
+  const char *stt = av ? T1("Alpha {v} is available", "v", av) : st == UPD_CHECKING ? T("Checking for updates…") : st == UPD_ERROR ? T("Could not check for updates") : "Ultimate Alpha 10.0.0";
+#else
   const char *stt = av ? T1(update_is_beta() ? "Beta {v} is available" : "Version {v} is available", "v", av) : st == UPD_CHECKING ? T("Checking for updates…") : st == UPD_ERROR ? T("Could not check for updates") : T("Up to date");
+#endif
   float sh = 16 + text_line_height(26), bh = text_line_height(46) + 4 + text_line_height(28) + 14 + sh, hd = about_hd(), ty = y + 28 + hd / 2 - bh / 2, tx = rtl ? ix - 30 : ix + AB_ICO + 30;
+#ifdef SB_ULTIMATE
+  { text_draw("Stremio Origin Ultimate", tx, ty, 42, 800, WHITE_A(255), -0.8f, 0, al); ty += text_line_height(42) + 4;
+    text_draw(T1("Version {v}", "v", update_alpha_tag()), tx, ty, 26, 600, RGB(0xfb, 0xbf, 0x24), 0, 0, al); ty += text_line_height(26) + 14; }
+#else
   text_draw("Stremio Origin", tx, ty, 46, 800, WHITE_A(255), -0.8f, 0, al); ty += text_line_height(46) + 4;
   text_draw(T1("Version {v}", "v", update_current()[0] ? update_current() : "…"), tx, ty, 28, 500, WHITE_A(200), 0, 0, al); ty += text_line_height(28) + 14;
+#endif
   float sw = 40 + text_width(stt, 26, 700, 0), sx = rtl ? tx - sw : tx; gfx_rrect(sx, ty, sw, sh, sh / 2, av ? ACC : WHITE_A(24)); text_draw(stt, sx + 20, ty + sh / 2 - text_line_height(26) / 2.0f, 26, 700, av ? ACC_FG : WHITE_A(230), 0, 0, ALIGN_LEFT);
   { const char *wl = T("What\xe2\x80\x99s new"); float ww = 40 + 26 + 10 + text_width(wl, 26, 700, 0), wx = rtl ? sx - 14 - ww : sx + sw + 14; int f = wnBtn; /* the version's page again */
     if (f) { lglass_accent(wx, ty, ww, sh, sh / 2, 1); } else { gfx_rrect(wx, ty, ww, sh, sh / 2, WHITE_A(14)); gfx_ring(wx, ty, ww, sh, sh / 2, 1, WHITE_A(46)); }
     icon_draw("g_spark", wx + 18, ty + sh / 2 - 13, 26, f ? ACC_FG : ACC2); text_draw(wl, wx + 18 + 26 + 10, ty + sh / 2 - text_line_height(26) / 2.0f, 26, 700, f ? ACC_FG : WHITE_A(240), 0, 0, ALIGN_LEFT);
     hit_add(wx, ty, ww, sh, wn_focus, wn_act, 0, 0); }
+#ifdef SB_ULTIMATE
+  { extern const char *alpha_warn_ar_text(void), *alpha_warn_en_text(void), *alpha_warn_cloud_note(void);
+    const char *aw = rtl ? alpha_warn_ar_text() : alpha_warn_en_text(), *cn = alpha_warn_cloud_note();
+    int nw = text_wrap_count(aw, w - 84, 5, 21, 500, 0), nc = text_wrap_count(cn, w - 84, 3, 19, 400, 0);
+    float wy = y + 28 + about_hd() + 18, wh = nw * 29.0f + 10 + nc * 26.0f + 18;
+    gfx_rrect(x + 28, wy, w - 56, wh, 14, RGBA(245, 158, 11, 22));
+    gfx_ring(x + 28, wy, w - 56, wh, 14, 1, RGBA(245, 158, 11, 90));
+    float wxp = rtl ? x + w - 42 : x + 42;
+    text_draw_wrapped(aw, wxp, wy + 10, w - 84, 5, 21, 500, WHITE_A(240), 0, al, 29.0f);
+    text_draw_wrapped(cn, wxp, wy + 10 + nw * 29.0f + 6, w - 84, 3, 19, 400, WHITE_A(170), 0, al, 26.0f); }
+#endif
   int n = update_note_count(); if (!n) return;
-  float ny = y + 28 + about_hd() + 22; gfx_rect(x + 30, ny, w - 60, 1, WHITE_A(20)); ny += 20;
+  float ny = y + 28 + about_hd() + 22;
+#ifdef SB_ULTIMATE
+  { extern const char *alpha_warn_ar_text(void), *alpha_warn_en_text(void), *alpha_warn_cloud_note(void);
+    const char *aw = rtl ? alpha_warn_ar_text() : alpha_warn_en_text(), *cn = alpha_warn_cloud_note();
+    int nw = text_wrap_count(aw, w - 84, 5, 21, 500, 0), nc = text_wrap_count(cn, w - 84, 3, 19, 400, 0);
+    ny += 18 + nw * 29.0f + 10 + nc * 26.0f + 18; }
+#endif
+  gfx_rect(x + 30, ny, w - 60, 1, WHITE_A(20)); ny += 20;
   text_draw(T1("What’s new in {v}", "v", av), rtl ? x + w - 30 : x + 30, ny, 26, 600, WHITE_A(230), 0, w - 60, al); ny += text_line_height(26) + 12;
   for (int i = 0; i < n; i++) { const char *nt = update_note(i); float lw = w - 60 - 24; int k = text_wrap_count(nt, lw, 3, 26, 400, 0);
     gfx_circle(rtl ? x + w - 30 - 6 : x + 30 + 6, ny + 17, 3.5f, WHITE_A(140));

@@ -94,10 +94,18 @@ static int ahead_push(ReadAhead *q, const unsigned char *p, size_t n) {
   return n == 0;
 }
 
+static inline void ahead_cancel(ReadAhead *q) {
+  if (!q || !q->bytes) return;
+  pthread_mutex_lock(&q->lock);
+  q->failed = 1; q->eof = 1;
+  pthread_cond_broadcast(&q->changed);
+  pthread_mutex_unlock(&q->lock);
+}
+
 static int ahead_finish(ReadAhead *q) {
   pthread_mutex_lock(&q->lock);
   q->eof = 1;
-  pthread_cond_signal(&q->changed);
+  pthread_cond_broadcast(&q->changed);
   pthread_mutex_unlock(&q->lock);
   pthread_join(q->thread, NULL);
   pthread_cond_destroy(&q->changed);

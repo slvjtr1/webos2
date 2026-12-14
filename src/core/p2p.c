@@ -3,6 +3,7 @@
 #include "core/p2p.h"
 #include "core/sbengine.h"
 #include "core/store.h"
+#include "core/storage_budget.h"
 #include "core/i18n.h"
 #include "core/usb.h"
 #include "core/net.h"
@@ -191,35 +192,42 @@ static void choose_profile(Prof *P) {
   P->memFree = plat_mem_free_mb(); if (P->memFree < 0) P->memFree = P->memTotal / 4;
   long nc = sysconf(_SC_NPROCESSORS_ONLN); P->cpus = nc > 0 ? (int)nc : 1;
   P->tier = P->memTotal < 1024 || P->memFree < 160 ? 0 : P->memTotal < 2048 || P->memFree < 400 ? 1 : 2;
+  long maxBudBytes = budget_max_torrent_bytes((long long)W_FLOOR * MB);
+  long maxBudMb = maxBudBytes > 0 ? (long)(maxBudBytes / MB) : 0;
   P->wmax = P->tier == 0 ? 256 : P->tier == 1 ? 384 : 512;
-  /* a USB drive switched on for it comes first: 70 % of its free room, the whole film up to 8 GB */
+  if (maxBudMb > 0 && P->wmax > maxBudMb) P->wmax = maxBudMb;
+  /* USB cache when enabled respects the shared 500 MB ceiling (no automatic USB exemption) */
   UsbDrive d; char ur[1024];
   if (usb_cache_on(&d)) { usb_root(ur, sizeof ur, d.mnt); mkdir(ur, 0755); struct stat st;
-    long uf = free_mb(d.mnt), bud = uf * 7 / 10; if (bud > W_USB_MAX) bud = W_USB_MAX;
-    if (!stat(ur, &st) && S_ISDIR(st.st_mode) && !access(ur, W_OK) && bud >= W_GOOD) {
-      P->loc = LOC_USB; snprintf(P->root, sizeof P->root, "%s", ur); P->budget = bud; P->reserve = uf - bud; P->wmax = W_USB_MAX;
+    long uf = free_mb(d.mnt), bud = uf * 7 / 10;
+    if (bud > maxBudMb) bud = maxBudMb;
+    if (!stat(ur, &st) && S_ISDIR(st.st_mode) && !access(ur, W_OK) && bud >= W_FLOOR) {
+      P->loc = LOC_USB; snprintf(P->root, sizeof P->root, "%s", ur); P->budget = bud; P->reserve = uf - bud; P->wmax = maxBudMb;
       P->seg = d.punch ? 0 : SEG_MB; snprintf(P->usbMnt, sizeof P->usbMnt, "%s", d.mnt); snprintf(P->usbFs, sizeof P->usbFs, "%s", d.fs);
       P->target = want_for(P, 0, 0); P->window = clamp_in(P, P->target, P->budget);
-      fprintf(stderr, "[p2p] window in usb %s (%s%s), %ld MB free, %ld MB now, up to %ld MB\n", P->root, d.fs, P->seg ? ", 16 MB segment files" : "", uf, P->window, P->budget);
+      fprintf(stderr, "[p2p] window in usb %s (%s%s), %ld MB free, %ld MB now, up to %ld MB (budget cap)\n", P->root, d.fs, P->seg ? ", 16 MB segment files" : "", uf, P->window, P->budget);
       return; }
-    fprintf(stderr, "[p2p] usb %s not usable now (%ld MB free)\n", d.mnt, uf); }
+    fprintf(stderr, "[p2p] usb %s not usable now (%ld MB free, budget %ld MB)\n", d.mnt, uf, maxBudMb); }
   /* the candidates */
   char fr[1024], tr[1024], sr[1024]; flash_root(fr, sizeof fr); tmp_root(tr, sizeof tr, 0); tmp_root(sr, sizeof sr, 1);
   int fOk = usable_dir(fr); long fFree = fOk ? free_mb(fr) : -1, fRes = flash_reserve(), fBud = fFree < 0 ? -1 : fFree - fRes;
+  if (fBud > maxBudMb) fBud = maxBudMb;
   const char *ram = NULL; int rKind = LOC_RAM; long rFree = -1, rRes = 0, rBud = -1;
   if (usable_dir(tr)) ram = tr; else if (usable_dir(sr)) ram = sr;
-  if (ram) { if (is_tmpfs(ram)) { rFree = ram_free_now(ram); rRes = ram_reserve(P); } else { rKind = LOC_DISK; rFree = free_mb(ram); rRes = keep_override() >= 0 ? keep_override() : 32; } rBud = rFree < 0 ? -1 : rFree - rRes; }
+  if (ram) { if (is_tmpfs(ram)) { rFree = ram_free_now(ram); rRes = ram_reserve(P); } else { rKind = LOC_DISK; rFree = free_mb(ram); rRes = keep_override() >= 0 ? keep_override() : 32; } rBud = rFree < 0 ? -1 : rFree - rRes;
+    if (rKind != LOC_RAM && rBud > maxBudMb) rBud = maxBudMb; }
   int pick; /* 0 flash, 1 ram */
   if (fOk && fBud >= W_GOOD) pick = 0;
   else if (ram && rBud >= W_GOOD) pick = 1;
   else if (fOk && ram) pick = rBud > fBud ? 1 : (rBud == fBud ? (rFree > fFree) : 0);
   else pick = fOk ? 0 : 1;
-  if (pick == 1 && !ram) pick = 0; /* nothing usable at all: the flash folder, the engine says what fails */
+  if (pick == 1 && !ram) pick = 0;
   P->flashShort = !fOk || fBud < W_GOOD;
   if (pick == 0) { P->loc = LOC_FLASH; snprintf(P->root, sizeof P->root, "%s", fr); P->budget = fBud; P->reserve = fRes; }
   else { P->loc = rKind; snprintf(P->root, sizeof P->root, "%s", ram); P->budget = rBud; P->reserve = rRes; }
-  if (pick == 0 && ram) rmdir(ram); else if (pick == 1) rmdir(fr); /* the probe's empty folder where the window is not */
-  if (P->budget < W_FLOOR) P->budget = W_FLOOR; /* never "not possible": the smallest window, wherever there is most room */
+  if (pick == 0 && ram) rmdir(ram); else if (pick == 1) rmdir(fr);
+  if (P->loc != LOC_RAM && maxBudMb < W_FLOOR) { P->budget = 0; P->window = 0; P->lowStorage = 1; return; }
+  if (P->budget < W_FLOOR) P->budget = P->loc == LOC_RAM ? W_FLOOR : maxBudMb;
   P->target = want_window(0); P->window = clamp_in(P, P->target, P->budget);
   P->lowStorage = low_of(P, P->window);
   char fs[96], rs[96];
@@ -277,26 +285,39 @@ static void apply_memory_settings(void) {
 static uint64_t mem_cache_bytes(void) { return (PF.tier == 0 ? 4 : PF.tier == 1 ? 8 : 16) * MB; }
 static uint64_t upload_bps(void) { return (PF.tier == 0 ? 256 : PF.tier == 1 ? 512 : 1024) * 1024ull; }
 
+static long long p2pShrinkCap = -1;
+static void p2p_budget_shrink(long long maxBytes) { __atomic_store_n(&p2pShrinkCap, maxBytes, __ATOMIC_RELEASE); }
+int p2p_budget_blocked(void) { return budget_torrent_fallback(); }
+
 static void *engine_start(void *a) { plat_thread_background(5); (void)a; /* libtorrent's threads start from here and keep the lower priority */
   choose_profile(&PF);
+  if (PF.loc != LOC_RAM && PF.window < W_FLOOR) {
+    snprintf(engErr, sizeof engErr, "Storage budget full (500 MB cap): use direct stream");
+    budget_set_engine_dir("", 0);
+    ENG_SET(ENG_FAILED); return NULL;
+  }
   snprintf(cacheDir, sizeof cacheDir, "%s", PF.root);
   snprintf(stateDir, sizeof stateDir, "%s/cache/engine-state", store_data_dir());
   rm_tree(cacheDir); mkdir(cacheDir, 0755); { char c[1100]; snprintf(c, sizeof c, "%s/cache", store_data_dir()); mkdir(c, 0755); } mkdir(stateDir, 0755); /* the DHT table stays between runs */
+  budget_set_shrink_cb(p2p_budget_shrink);
+  budget_set_engine_dir(PF.loc == LOC_RAM ? "" : cacheDir, PF.loc == LOC_RAM ? 0 : (long long)PF.window * MB);
   int r = E->start(stateDir, cacheDir, (uint64_t)PF.window * MB, upload_bps(), mem_cache_bytes(), (uint64_t)PF.seg * MB);
-  if (r) { snprintf(engErr, sizeof engErr, "%s", E->error(NULL)); ENG_SET(ENG_FAILED); return NULL; }
+  if (r) { snprintf(engErr, sizeof engErr, "%s", E->error(NULL)); budget_set_engine_dir("", 0); ENG_SET(ENG_FAILED); return NULL; }
   apply_memory_settings();
   fprintf(stderr, "[p2p] engine on: window %ld MB in %s, piece cache %llu MB, upload %llu KB/s, tier %d\n", PF.window, loc_name(PF.loc),
     (unsigned long long)(mem_cache_bytes() / MB), (unsigned long long)(upload_bps() / 1024), PF.tier); p2p_storage_ctx();
   ENG_SET(ENG_ON);
   return NULL;
 }
-static void *engine_stop(void *a) { (void)a; E->stop(); rm_tree(cacheDir); rmdir(cacheDir); ENG_SET(ENG_OFF); return NULL; }
+static void *engine_stop(void *a) { (void)a; E->stop(); rm_tree(cacheDir); rmdir(cacheDir); budget_set_engine_dir("", 0); ENG_SET(ENG_OFF); return NULL; }
 /* left-overs of a run that did not end well (a crash, the TV switched off): in RAM they would hold memory until the
    TV restarts. Swept once at start, on a thread */
 static void *sweep(void *a) { (void)a; plat_thread_background(15);
   char p[1024]; flash_root(p, sizeof p); rm_tree(p); tmp_root(p, sizeof p, 0); rm_tree(p); rmdir(p); tmp_root(p, sizeof p, 1); rm_tree(p); rmdir(p);
+#ifndef SB_ULTIMATE
   for (int i = 0; i < 2; i++) { struct stat st; const char *old = i ? "/dev/shm/sb-engine" : "/tmp/sb-engine"; /* the shared name earlier versions used, when it is ours */
     if (!lstat(old, &st) && S_ISDIR(st.st_mode) && st.st_uid == geteuid()) { rm_tree(old); rmdir(old); } }
+#endif
   __atomic_store_n(&cleaning, 0, __ATOMIC_RELEASE); return NULL; }
 /* ---- the window changes place while the engine runs: the USB drive went or was switched off (at once, even mid-film:
    the engine downloads again in the next place and the stream keeps its address), or one was switched on (between
@@ -494,6 +515,12 @@ static void watch_room(double t) {
   if (PF.loc == LOC_RAM) fr -= resident; /* the Mac's stand-in free memory (SB_MEMFREE) does not shrink as the window fills; a TV's does */
 #endif
   long room = fr + resident - PF.reserve;
+  if (PF.loc != LOC_RAM) {
+    long long budAv = budget_available_for(SB_BUD_ENGINE, 1) / (long)MB;
+    long long sh = __atomic_exchange_n(&p2pShrinkCap, -1, __ATOMIC_ACQ_REL);
+    if (sh >= 0 && sh / (long)MB < budAv) budAv = sh / (long)MB;
+    if (budAv < room) room = (long)budAv;
+  }
   if (t - A.lastReport >= 30) { A.lastReport = t; /* for the TV's log: is the window holding, and how does the engine fare */
     fprintf(stderr, "[p2p] buffer: %ld MB in %s (window %ld MB, freed %llu MB, refetched %llu pieces), %ld MB free there, %u peers, %.1f MB/s, engine cache %llu MB%s\n", resident, loc_name(PF.loc), PF.window,
       (unsigned long long)(st.freed / MB), (unsigned long long)st.refetched, fr, st.peers, A.rate / 1e6, (unsigned long long)(st.mem_cache_used / MB), st.window_unsupported ? ", STORAGE CANNOT FREE PIECES" : ""); }
@@ -504,7 +531,8 @@ static void watch_room(double t) {
   if (w != PF.window && (w < PF.window - (PF.loc == LOC_USB ? step : 0) || w - PF.window >= step)) { /* shrink at once, grow in steps worth a change */
     fprintf(stderr, "[p2p] window %ld -> %ld MB (%s: %ld MB free, %ld MB ours, film wants %ld MB)%s\n", PF.window, w, loc_name(PF.loc), fr, resident, PF.target,
       st.window_unsupported ? " [storage cannot free pieces]" : "");
-    PF.window = w; E->window((uint64_t)w * MB); }
+    PF.window = w; E->window((uint64_t)w * MB);
+    if (PF.loc != LOC_RAM) budget_set_engine_dir(cacheDir, (long long)w * MB); }
 }
 
 /* full speed at the start, after a seek and while the player waits; after 15 s of smooth play, at most
@@ -581,7 +609,7 @@ void p2p_pump(void) {
   static int swept; if (!swept) { swept = 1; __atomic_store_n(&cleaning, 1, __ATOMIC_RELEASE); pthread_t th; if (!pthread_create(&th, NULL, sweep, NULL)) pthread_detach(th); else cleaning = 0; }
   double t = now_s(); int es = ENG();
   if (E && es == ENG_ON && (A.ih[0] || R.on)) { /* the measured rate: bytes received between looks, smoothed */
-    if (t - A.lastT >= 1.0) { sbe_stats st; if (!E->stats(&st)) { if (A.lastT > 0 && st.downloaded >= A.lastBytes) { double r = (double)(st.downloaded - A.lastBytes) / (t - A.lastT); A.rate = A.rate * 0.6 + r * 0.4; } A.lastBytes = st.downloaded; } A.lastT = t; }
+    if (t - A.lastT >= 1.0) { sbe_stats st; if (!E->stats(&st)) { if (A.lastT > 0 && st.downloaded >= A.lastBytes) { double r = (double)(st.downloaded - A.lastBytes) / (t - A.lastT); A.rate = A.rate * 0.6 + r * 0.4; budget_note_net_rx((long long)(st.downloaded - A.lastBytes)); } A.lastBytes = st.downloaded; } A.lastT = t; }
     if (A.ih[0]) watch_room(t); }
   watch_usb(t);
   if (!R.on) { if (E && es == ENG_ON && !A.ih[0] && idleSince > 0 && t - idleSince > idle_limit()) { ENG_SET(ENG_STOPPING); pthread_t th; if (!pthread_create(&th, NULL, engine_stop, NULL)) pthread_detach(th); else ENG_SET(ENG_ON); idleSince = 0; fprintf(stderr, "[p2p] engine stopped after %.0f idle seconds\n", idle_limit()); } return; }

@@ -8,6 +8,7 @@
 typedef struct {
   long long first, end, total, length; /* end is exclusive */
   char tag[160];
+  char lastMod[80];
   int status, valid;
 } RelayRange;
 static inline void relay_header(RelayRange *r, const char *line) {
@@ -19,6 +20,12 @@ static inline void relay_header(RelayRange *r, const char *line) {
     size_t n = strcspn(p, "\r\n");
     if (n >= 2 && n < sizeof r->tag && *p == '"' && p[n-1] == '"') {
       memcpy(r->tag, p, n); r->tag[n] = 0;
+    }
+  } else if (!strncasecmp(line, "last-modified:", 14)) {
+    const char *p = line + 14; p += strspn(p, " \t");
+    size_t n = strcspn(p, "\r\n");
+    if (n > 0 && n < sizeof r->lastMod) {
+      memcpy(r->lastMod, p, n); r->lastMod[n] = 0;
     }
   } else if (!strncasecmp(line, "content-range:", 14)) {
     long long a, b, total;
@@ -35,8 +42,11 @@ static inline void relay_header(RelayRange *r, const char *line) {
   }
 }
 static inline int relay_continue(const RelayRange *file, long long next, const RelayRange *part) {
-  return file->valid && file->tag[0] && next > file->first && next < file->end &&
-         part->valid && part->status == 206 && next == part->first &&
-         file->total == part->total && file->end == part->end && !strcmp(file->tag, part->tag);
+  if (!file->valid || (!file->tag[0] && !file->lastMod[0])) return 0;
+  if (next <= file->first || next >= file->end) return 0;
+  if (!part->valid || part->status != 206 || next != part->first) return 0;
+  if (file->total != part->total || file->end != part->end) return 0;
+  if (file->tag[0]) return strcmp(file->tag, part->tag) == 0;
+  return strcmp(file->lastMod, part->lastMod) == 0;
 }
 #endif

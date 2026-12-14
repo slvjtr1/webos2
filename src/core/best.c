@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
+#include <time.h>
 #include <math.h>
 #ifndef SB_BEST_PURE
 #include "core/app.h"
@@ -334,6 +336,108 @@ static void rel_name(const Stream *s, char *out, size_t cap) { /* the release: t
   out[0] = 0; }
 /* A prediction, independent of the quality preference and automatic pick.
    Direct files need room for bitrate peaks. Swarm speeds are less stable. */
+#define PROV_MAX 24
+#define PROV_TTL_MS (7.0 * 86400000.0)
+typedef struct { char key[48]; int ok, fails, stalls; double updated; } ProvStat;
+static ProvStat provStats[PROV_MAX];
+static int provLoaded;
+
+static void prov_key(const char *in, char *out, size_t cap) {
+  out[0] = 0; if (!in || !*in) return;
+  const char *p = in, *sch = strstr(in, "://");
+  if (sch) {
+    p = sch + 3;
+    const char *at = strchr(p, '@'), *sl = strchr(p, '/');
+    if (at && (!sl || at < sl)) p = at + 1; /* never leak userinfo */
+  }
+  size_t k = 0;
+  for (; *p && *p != '/' && *p != '?' && *p != '#' && *p != ':' && k + 1 < cap; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (isalnum(c) || c == '.' || c == '-' || c == '_') out[k++] = (char)tolower(c);
+  }
+  out[k] = 0;
+}
+
+#ifndef SB_BEST_PURE
+static unsigned revision;
+static void prov_load_once(void) {
+  if (provLoaded) return; provLoaded = 1;
+  const char *raw = store_get("provStats", "");
+  if (!raw || !*raw) return;
+  cJSON *arr = cJSON_Parse(raw);
+  if (!cJSON_IsArray(arr)) { cJSON_Delete(arr); return; }
+  int i = 0; const cJSON *it; double now = (double)time(NULL) * 1000.0;
+  cJSON_ArrayForEach(it, arr) {
+    if (i >= PROV_MAX) break;
+    const char *k = js_str(it, "k", ""); double upd = js_num(it, "t", 0);
+    if (!*k || now - upd > PROV_TTL_MS) continue;
+    snprintf(provStats[i].key, sizeof provStats[i].key, "%s", k);
+    provStats[i].ok = (int)js_num(it, "o", 0);
+    provStats[i].fails = (int)js_num(it, "f", 0);
+    provStats[i].stalls = (int)js_num(it, "s", 0);
+    provStats[i].updated = upd;
+    i++;
+  }
+  cJSON_Delete(arr);
+}
+static void prov_save(void) {
+  cJSON *arr = cJSON_CreateArray();
+  for (int i = 0; i < PROV_MAX; i++) {
+    if (!provStats[i].key[0]) continue;
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "k", provStats[i].key);
+    cJSON_AddNumberToObject(o, "o", provStats[i].ok);
+    cJSON_AddNumberToObject(o, "f", provStats[i].fails);
+    cJSON_AddNumberToObject(o, "s", provStats[i].stalls);
+    cJSON_AddNumberToObject(o, "t", provStats[i].updated);
+    cJSON_AddItemToArray(arr, o);
+  }
+  char *s = cJSON_PrintUnformatted(arr); cJSON_Delete(arr);
+  if (s) { store_set("provStats", s); free(s); }
+}
+#else
+static void prov_load_once(void) { provLoaded = 1; }
+static void prov_save(void) { }
+#endif
+
+void best_record_outcome(const char *addonOrUrl, int ok, int netStalls, int userPauseOrGlobalOffline) {
+  if (userPauseOrGlobalOffline) return; /* never punish provider on user pause or local/global offline loss */
+  char k[48]; prov_key(addonOrUrl, k, sizeof k); if (!k[0]) return;
+  prov_load_once();
+  double now = (double)time(NULL) * 1000.0;
+  int slot = -1, oldest = 0;
+  for (int i = 0; i < PROV_MAX; i++) {
+    if (!strcmp(provStats[i].key, k)) { slot = i; break; }
+    if (!provStats[i].key[0] && slot < 0) slot = i;
+    if (provStats[i].updated < provStats[oldest].updated) oldest = i;
+  }
+  if (slot < 0) { slot = oldest; memset(&provStats[slot], 0, sizeof provStats[slot]); }
+  if (!provStats[slot].key[0] || strcmp(provStats[slot].key, k)) snprintf(provStats[slot].key, sizeof provStats[slot].key, "%s", k);
+  if (ok) provStats[slot].ok++; else provStats[slot].fails++;
+  if (netStalls > 0) provStats[slot].stalls += netStalls;
+  provStats[slot].updated = now;
+  prov_save();
+#ifndef SB_BEST_PURE
+  revision++;
+#endif
+}
+
+int best_provider_unstable(const char *addonOrUrl, char *reasonOut, size_t cap) {
+  char k[48]; prov_key(addonOrUrl, k, sizeof k); if (!k[0]) return 0;
+  prov_load_once();
+  double now = (double)time(NULL) * 1000.0;
+  for (int i = 0; i < PROV_MAX; i++) {
+    if (strcmp(provStats[i].key, k)) continue;
+    if (now - provStats[i].updated > PROV_TTL_MS) return 0;
+    int tot = provStats[i].ok + provStats[i].fails;
+    if (tot >= 2 && (provStats[i].fails * 2 >= tot || provStats[i].stalls >= tot * 2)) {
+      if (reasonOut && cap) snprintf(reasonOut, cap, "%s", T("Provider unstable recently"));
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static StreamRating stream_rating(double avg, double link, int p2p, int seeds,
                                   int uncached, int incompatible, int uncertain) {
   if (incompatible) return STREAM_UNSUPPORTED;
@@ -386,7 +490,14 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
   if (s->url[0] || p2p) {
     int uncertain = !knownTV || !r || cam || mute ||
                     !(hevc || avc || has_word(l, "av1") || has_word(l, "vp9"));
-    f->rating = stream_rating(avg, line, p2p, sd, unc, hi10 || (knownTV && incompatible), uncertain);
+    /* Never classify missing TV device info (!knownTV) as confirmed Unsupported */
+    f->rating = stream_rating(avg, line, p2p, sd, unc, knownTV && incompatible, uncertain);
+    char provReason[128] = "";
+    const char *provId = s->addon[0] ? s->addon : s->url;
+    if (f->rating == STREAM_GOOD && best_provider_unstable(provId, provReason, sizeof provReason)) {
+      f->rating = STREAM_MAY_STUTTER;
+      if (!f->warn[0] && provReason[0]) snprintf(f->warn, sizeof f->warn, "%s", provReason);
+    }
   }
   char rb[16]; snprintf(rb, sizeof rb, "%dp", maxr >= 2160 ? 2160 : maxr);
   if (cam) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("Camera recording")); }
@@ -742,6 +853,11 @@ static void *probe_worker(void *arg) {
 }
 void best_playback_start(void) {
   if (probing) __atomic_store_n(&probeStop, 1, __ATOMIC_RELAXED);
+}
+void best_pause_probes(int pause) {
+  if (!pause) return;
+  best_playback_start();
+  best_speed_cancel();
 }
 void best_startup(void) {
 #ifdef SB_WEBOS

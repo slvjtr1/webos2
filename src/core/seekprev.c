@@ -6,6 +6,8 @@
 #include "core/sbdts.h"
 #include "core/net.h"
 #include "core/store.h"
+#include "core/storage_budget.h"
+#include "core/hproxy.h"
 #include "core/video.h"
 #include "platform/plat.h"
 #include "platform/mem.h"
@@ -193,6 +195,7 @@ static int may_fill(Ctx *c, double now) { /* the film first, always: no fill whi
   if (__atomic_load_n(&spResting, __ATOMIC_RELAXED)) return 0;
 #endif
   if (spHold) return 0; /* (a conversion opening: sp_hold) */
+  if (hproxy_video_busy() || !budget_previews_allowed()) return 0; /* yield to playback / 500MB storage cap */
   if (sp_metered && sp_metered()) return 0; if (now < c->backUntil) return 0;
   if (c->paused && !c->buffering) return 1;
   if (c->buffering || now - c->seekAt < 3) { c->steadySince = 0; return 0; }
@@ -412,8 +415,9 @@ void sp_reload(const char *key) { pthread_mutex_lock(&gmu); Ctx *c = cur; if (c 
     cache_load(c); pthread_mutex_unlock(&c->mu); } pthread_mutex_unlock(&gmu); } /* (taken while the film was already open: its pictures now) */
 int sp_import(const char *key, const unsigned char *b, size_t n) { int nk = 0, W = 0, H = 0, cnt = 0; if (!b || n < 21 || memcmp(b, "SBPV1", 5)) return 0; memcpy(&nk, b + 5, 4); memcpy(&W, b + 9, 4); memcpy(&H, b + 13, 4); memcpy(&cnt, b + 17, 4);
   if (nk < 4 || nk > 200000 || W < 64 || W > 1024 || H < 32 || H > 1024 || cnt <= 0 || cnt > nk) return 0; char d[1100]; if (!cache_dir(d, sizeof d)) return 0; unsigned kh = key_hash(key); char fn[1200], tmp[1300]; name_for(d, kh, nk, fn, sizeof fn); snprintf(tmp, sizeof tmp, "%s.tmp", fn);
-  if (!cache_room(cache_free(d), n)) return 0;
-  FILE *f = fopen(tmp, "wb"); if (!f) return 0; int ok = fwrite(b, 1, n, f) == n; if (fclose(f)) ok = 0; if (!ok || rename(tmp, fn)) { unlink(tmp); return 0; } ref_write(d, kh, fn); cache_trim(d); fprintf(stderr, "[seekprev] %d pictures taken from the phone (%zu KB, %dx%d)\n", cnt, n / 1024, W, H); return 1; }
+  if (!budget_previews_allowed() || !budget_reserve(SB_BUD_PREV, (long long)n, fn)) return 0;
+  if (!cache_room(cache_free(d), n)) { budget_release(SB_BUD_PREV, (long long)n, 0); return 0; }
+  FILE *f = fopen(tmp, "wb"); if (!f) { budget_release(SB_BUD_PREV, (long long)n, 0); return 0; } int ok = fwrite(b, 1, n, f) == n; if (fclose(f)) ok = 0; if (!ok || rename(tmp, fn)) { unlink(tmp); budget_release(SB_BUD_PREV, (long long)n, 0); return 0; } budget_release(SB_BUD_PREV, (long long)n, (long long)n); ref_write(d, kh, fn); cache_trim(d); fprintf(stderr, "[seekprev] %d pictures taken from the phone (%zu KB, %dx%d)\n", cnt, n / 1024, W, H); return 1; }
 static long long cache_free(const char *d) { struct statvfs v; if (statvfs(d, &v)) return -1; return (long long)v.f_bavail * (long long)v.f_frsize; }
 static void cache_trim(const char *d) { long long fr = cache_free(d), cap = fr > 0 ? fr / CACHE_SHARE : 0; if (fr < 0) return; if (cap > CACHE_MAX) cap = CACHE_MAX; /* (the least recently used go until all fit) */
   for (int round = 0; round < 64; round++) { DIR *dd = opendir(d); if (!dd) return; struct dirent *e; long long tot = 0; time_t old = 0; char oldN[512] = "";
@@ -438,10 +442,11 @@ static int kt_write(const char *sp, const int *ms, int nk);
 static void *sp_cache_write(void *a) { SaveJob *j = a; nice_to(10); char d[1100]; snprintf(d, sizeof d, "%s", j->fn); char *sl = strrchr(d, '/'); if (sl) *sl = 0;
   long long fr = cache_free(d); long long sz = 21; for (int i = 0; i < j->n; i++) sz += 8 + j->len[i];
   if (j->ktms) sz += 16 + 8LL * j->nk;
-  if (cache_room(fr, sz)) { char tmp[1300]; snprintf(tmp, sizeof tmp, "%s.tmp", j->fn); FILE *f = fopen(tmp, "wb"); int ok = f != NULL;
+  if (budget_previews_allowed() && cache_room(fr, sz) && budget_reserve(SB_BUD_PREV, sz, j->fn)) {
+    char tmp[1300]; snprintf(tmp, sizeof tmp, "%s.tmp", j->fn); FILE *f = fopen(tmp, "wb"); int ok = f != NULL;
     if (ok) { ok = fwrite("SBPV1", 1, 5, f) == 5 && fwrite(&j->nk, 4, 1, f) == 1 && fwrite(&j->W, 4, 1, f) == 1 && fwrite(&j->H, 4, 1, f) == 1 && fwrite(&j->n, 4, 1, f) == 1;
       for (int i = 0; ok && i < j->n; i++) ok = fwrite(&j->k[i], 4, 1, f) == 1 && fwrite(&j->len[i], 4, 1, f) == 1 && fwrite(j->jpg[i], 1, j->len[i], f) == (size_t)j->len[i]; if (fclose(f)) ok = 0; }
-    if (ok && !rename(tmp, j->fn)) { if (j->ktms) kt_write(j->fn, j->ktms, j->nk); fprintf(stderr, "[seekprev] %d pictures kept on this device (%lld KB)\n", j->n, sz / 1024); ref_write(d, j->kh, j->fn); cache_trim(d); } else unlink(tmp); }
+    if (ok && !rename(tmp, j->fn)) { budget_release(SB_BUD_PREV, sz, sz); if (j->ktms) kt_write(j->fn, j->ktms, j->nk); fprintf(stderr, "[seekprev] %d pictures kept on this device (%lld KB)\n", j->n, sz / 1024); ref_write(d, j->kh, j->fn); cache_trim(d); } else { unlink(tmp); budget_release(SB_BUD_PREV, sz, 0); } }
   for (int i = 0; i < j->n; i++) free(j->jpg[i]); free(j->k); free(j->len); free(j->ktms); free(j->jpg); free(j); return NULL; }
 static void cache_save(Ctx *c) { /* (caller holds c->mu): a copy of what's made, written by a thread of its own */
   if (c->got <= c->saved || c->got < 4) return; SaveJob *j = calloc(1, sizeof *j); if (!j) return; cache_name(c, j->fn, sizeof j->fn); if (!j->fn[0]) { free(j); return; }

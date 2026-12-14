@@ -45,6 +45,9 @@ double best_speed_since(void);         /* seconds since the running test began (
    calls cb) while a test runs, as the helper's endpoint did */
 void best_speed_run(void (*cb)(int ok, double mbps, void *ud), void *ud);
 void best_speed_cancel(void);          /* stops the downloads; cb is not called */
+void best_pause_probes(int pause);     /* pause background probes/speed tests when active video buffers */
+void best_record_outcome(const char *addonOrUrl, int ok, int netStalls, int userPauseOrGlobalOffline);
+int  best_provider_unstable(const char *addonOrUrl, char *reasonOut, size_t cap);
 
 int  best_on(void);                    /* the setting */
 int  best_max_quality(void);           /* true max 4K priority (no silent bitrate/panel downgrades) */

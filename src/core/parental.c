@@ -3,6 +3,7 @@
 #include "core/json.h"
 #include "core/i18n.h"
 #include "core/store.h"
+#include "core/storage_budget.h"
 #include <sys/stat.h>
 #include <time.h>
 #include <stdio.h>
@@ -24,8 +25,18 @@ static int disk_read(const char *id, ParGuide *g) {
   memset(g, 0, sizeof *g); for (int i = 0; ok && i < n; i++) ok = fscanf(f, "%d %d", &g->cat[i], &g->lvl[i]) == 2 && g->cat[i] >= 0 && g->cat[i] < PG_CATS && g->lvl[i] >= 1 && g->lvl[i] <= 3;
   fclose(f); if (!ok || time(NULL) - at > (n ? 30 : 3) * 86400L) return 0; g->n = n; return 1; }
 static void disk_write(const char *id, const ParGuide *g) {
-  char p[1300], d[1300]; snprintf(d, sizeof d, "%s/cache/pg", store_data_dir()); mkdir(d, 0755); disk_path(id, p, sizeof p);
-  FILE *f = fopen(p, "w"); if (!f) return; fprintf(f, "%ld %d", (long)time(NULL), g->n); for (int i = 0; i < g->n; i++) fprintf(f, " %d %d", g->cat[i], g->lvl[i]); fprintf(f, "\n"); fclose(f); }
+  char p[1300], tmp[1340], d[1300], buf[256]; snprintf(d, sizeof d, "%s/cache/pg", store_data_dir()); mkdir(d, 0755); disk_path(id, p, sizeof p);
+  int n = snprintf(buf, sizeof buf, "%ld %d", (long)time(NULL), g->n);
+  for (int i = 0; i < g->n && n < (int)sizeof buf - 16; i++) n += snprintf(buf + n, sizeof buf - n, " %d %d", g->cat[i], g->lvl[i]);
+  if (n < (int)sizeof buf - 2) { buf[n++] = '\n'; buf[n] = 0; }
+  struct stat st; long long oldSz = (!stat(p, &st) && S_ISREG(st.st_mode)) ? (long long)st.st_size : 0;
+  if (!budget_reserve(SB_BUD_CACHE, (long long)n, p)) return;
+  snprintf(tmp, sizeof tmp, "%s.tmp", p);
+  FILE *f = fopen(tmp, "wb"); if (!f) { budget_release(SB_BUD_CACHE, (long long)n, 0); return; }
+  int ok = fwrite(buf, 1, (size_t)n, f) == (size_t)n; if (fclose(f)) ok = 0;
+  if (!ok || rename(tmp, p)) { remove(tmp); budget_release(SB_BUD_CACHE, (long long)n, 0); return; }
+  budget_release(SB_BUD_CACHE, (long long)n, (long long)n - oldSz);
+}
 static void keep(const char *id, const ParGuide *g) { for (int i = 0; i < keptN; i++) if (!strcmp(kept[i].id, id)) { kept[i].g = *g; return; }
   Kept *e = &kept[keptNext]; keptNext = (keptNext + 1) % KEEP; if (keptN < KEEP) keptN++; snprintf(e->id, sizeof e->id, "%s", id); e->g = *g; }
 typedef struct Ask { char id[16]; int nw; ParGuideCb cb[4]; void *ud[4]; struct Ask *next; } Ask; /* waiters on one request */

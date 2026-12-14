@@ -29,7 +29,7 @@
 #define MAXTOK 8
 
 typedef struct { int fd, ws, auth; char *in; int inN; char *out; int outN; int lastS; double lastAt, heardAt, pingAt; char *msg; int msgN, msgOp; unsigned trHash; char pname[48], sid[8]; } Client; /* sid: the session's id, logged here and told to the phone (both reports name it) */ /* pname: the phone's name, from its hello */ /* trHash: the tracks last told */ /* msg: a message arriving in fragments */
-static CastHooks H; static int udp = -1, lis = -1, on; static Client C[MAXC];
+static CastHooks H; static int udp = -1, lis = -1, on, udpPort = CAST_UDP_PORT, wsPort = CAST_WS_PORT; static Client C[MAXC];
 static char tvId[40], mac[24], code[8]; static int codeFor = -1, wrong; static double codeAt, lockUntil;
 
 static double mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -253,19 +253,35 @@ static void states(double now) {
 int cast_start(const CastHooks *h) {
   if (on) return 1; H = *h; for (int i = 0; i < MAXC; i++) C[i].fd = -1; ids();
   int one = 1; struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY);
+  udpPort = CAST_UDP_PORT; wsPort = CAST_WS_PORT;
+#ifdef SB_ULTIMATE
+  /* Coexistence: try primary ports first only if free without clobbering the original app, else shift cleanly (+10..+20) */
+  for (int off = 0; off <= 20 && udp < 0; off += 10) {
+    int p = CAST_UDP_PORT + off, u = socket(AF_INET, SOCK_DGRAM, 0);
+    if (u < 0) continue;
+    setsockopt(u, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); setsockopt(u, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+    if (off > 0) REUSEPORT(u);
+    a.sin_port = htons((uint16_t)p);
+    if (bind(u, (struct sockaddr *)&a, sizeof a) == 0) { nonblock(u); udp = u; udpPort = p; } else close(u);
+  }
+#else
   udp = socket(AF_INET, SOCK_DGRAM, 0);
   if (udp >= 0) { setsockopt(udp, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); setsockopt(udp, SOL_SOCKET, SO_BROADCAST, &one, sizeof one); REUSEPORT(udp); a.sin_port = htons(CAST_UDP_PORT);
     if (bind(udp, (struct sockaddr *)&a, sizeof a) != 0) { close(udp); udp = -1; } else nonblock(udp); }
+#endif
   if (udp < 0) { /* the port held (an app before this one that has not let go of it): this network's own address only, so a phone asking each address still finds it (its broadcast does not reach it then) */
     struct ifaddrs *ifs = NULL; if (!getifaddrs(&ifs)) { for (struct ifaddrs *f = ifs; f && udp < 0; f = f->ifa_next) { if (!f->ifa_addr || f->ifa_addr->sa_family != AF_INET || (f->ifa_flags & IFF_LOOPBACK)) continue;
         struct sockaddr_in b = *(struct sockaddr_in *)f->ifa_addr; if (!lan(&b)) continue; b.sin_port = htons(CAST_UDP_PORT); int u = socket(AF_INET, SOCK_DGRAM, 0); if (u < 0) continue;
-        setsockopt(u, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); REUSEPORT(u); if (bind(u, (struct sockaddr *)&b, sizeof b) == 0) { nonblock(u); udp = u; fprintf(stderr, "[cast] discovery: the port is held, this address only\n"); } else close(u); }
+        setsockopt(u, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); REUSEPORT(u); if (bind(u, (struct sockaddr *)&b, sizeof b) == 0) { nonblock(u); udp = u; udpPort = CAST_UDP_PORT; fprintf(stderr, "[cast] discovery: the port is held, this address only\n"); } else close(u); }
       freeifaddrs(ifs); } }
-  lis = socket(AF_INET, SOCK_STREAM, 0);
-  if (lis >= 0) { setsockopt(lis, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); a.sin_port = htons(CAST_WS_PORT);
-    if (bind(lis, (struct sockaddr *)&a, sizeof a) != 0 || listen(lis, 4) != 0) { close(lis); lis = -1; } else nonblock(lis); }
+  for (int off = 0; off <= 20 && lis < 0; off += (off == 0 ? 10 : 1)) {
+    int p = CAST_WS_PORT + off, l = socket(AF_INET, SOCK_STREAM, 0);
+    if (l < 0) continue;
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); a.sin_port = htons((uint16_t)p);
+    if (bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0) { nonblock(l); lis = l; wsPort = p; } else close(l);
+  }
   on = udp >= 0 || lis >= 0;
-  fprintf(stderr, "[cast] receiver: discovery %s, control %s, mac %s\n", udp >= 0 ? "on" : "off", lis >= 0 ? "on" : "off", mac[0] ? "known" : "unknown");
+  fprintf(stderr, "[cast] receiver: discovery %s (%d), control %s (%d), mac %s\n", udp >= 0 ? "on" : "off", udpPort, lis >= 0 ? "on" : "off", wsPort, mac[0] ? "known" : "unknown");
   return lis >= 0;
 }
 void cast_tick(void) {
@@ -274,7 +290,7 @@ void cast_tick(void) {
     ssize_t n = recvfrom(udp, b, sizeof b - 1, 0, (struct sockaddr *)&from, &fl); if (n <= 0) break; b[n] = 0;
     if (strncmp(b, "SBORIGIN?", 9) || !lan(&from)) continue;
     char r[400]; int rn = snprintf(r, sizeof r, "{\"id\":\"%s\",\"name\":\"%s\",\"plat\":\"%s\",\"ver\":\"%s\",\"port\":%d,\"mac\":\"%s\",\"paired\":%s}\n",
-      tvId, H.name ? H.name() : "TV", H.plat, H.ver, CAST_WS_PORT, mac, H.get("castTokens", "")[0] ? "true" : "false");
+      tvId, H.name ? H.name() : "TV", H.plat, H.ver, wsPort, mac, H.get("castTokens", "")[0] ? "true" : "false");
     sendto(udp, r, (size_t)rn, 0, (struct sockaddr *)&from, fl); }
   if (lis >= 0) for (int k = 0; k < 2; k++) { struct sockaddr_in from; socklen_t fl = sizeof from; int fd = accept(lis, (struct sockaddr *)&from, &fl); if (fd < 0) break;
     int slot = -1; for (int i = 0; i < MAXC; i++) if (C[i].fd < 0) { slot = i; break; }

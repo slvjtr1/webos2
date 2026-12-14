@@ -617,3 +617,133 @@ static int sub_decode(void *h, const unsigned char *data, int len, sbd_sub_frame
 static const sbd_sub_api SUB_ = { sub_api, sub_open, sub_decode, sub_free_frame, sub_flush, sub_close };
 API const sbd_sub_api *sbd_sub_get(void) { return &SUB_; }
 #endif
+
+#ifdef SBD_AUD
+/* ---- audio packet decoder for smart subtitles: one compressed packet in, 16 kHz mono float32 PCM out ---- */
+typedef struct {
+  AVCodecContext *c;
+  AVPacket *pk;
+  AVFrame *f;
+  SwrContext *swr;
+  int swrRate, swrFmt, swrCh;
+} AudDec;
+
+static int aud_api(void) { return SBD_AUD_VERSION; }
+
+static enum AVCodecID aud_codec_id(const char *s) {
+  if (!s || !*s) return AV_CODEC_ID_NONE;
+  if (!strncmp(s, "A_AAC", 5) || !strcasecmp(s, "aac")) return AV_CODEC_ID_AAC;
+  if (!strcasecmp(s, "A_AC3") || !strcasecmp(s, "ac3")) return AV_CODEC_ID_AC3;
+  if (!strcasecmp(s, "A_EAC3") || !strcasecmp(s, "eac3")) return AV_CODEC_ID_EAC3;
+  if (!strncmp(s, "A_DTS", 5) || !strcasecmp(s, "dts") || !strcasecmp(s, "dca")) return AV_CODEC_ID_DTS;
+  if (!strcasecmp(s, "A_TRUEHD") || !strcasecmp(s, "truehd")) return AV_CODEC_ID_TRUEHD;
+  if (!strcasecmp(s, "A_MLP") || !strcasecmp(s, "mlp")) return AV_CODEC_ID_MLP;
+  if (!strcasecmp(s, "A_OPUS") || !strcasecmp(s, "opus")) return AV_CODEC_ID_OPUS;
+  if (!strcasecmp(s, "A_VORBIS") || !strcasecmp(s, "vorbis")) return AV_CODEC_ID_VORBIS;
+  if (!strcasecmp(s, "A_FLAC") || !strcasecmp(s, "flac")) return AV_CODEC_ID_FLAC;
+  if (!strcasecmp(s, "A_MPEG/L3") || !strcasecmp(s, "mp3")) return AV_CODEC_ID_MP3;
+  if (!strcasecmp(s, "A_MPEG/L2") || !strcasecmp(s, "mp2")) return AV_CODEC_ID_MP2;
+  if (!strcasecmp(s, "A_PCM/INT/LIT") || !strcasecmp(s, "pcm_s16le")) return AV_CODEC_ID_PCM_S16LE;
+  return AV_CODEC_ID_NONE;
+}
+
+static void aud_close(void *h) {
+  AudDec *d = h;
+  if (!d) return;
+  swr_free(&d->swr);
+  avcodec_free_context(&d->c);
+  av_packet_free(&d->pk);
+  av_frame_free(&d->f);
+  free(d);
+}
+
+static void *aud_open(const char *codecId, const unsigned char *extra, int extraLen, int channels, int sampleRate) {
+  enum AVCodecID id = aud_codec_id(codecId);
+  const AVCodec *cd = id != AV_CODEC_ID_NONE ? avcodec_find_decoder(id) : NULL;
+  if (!cd) return NULL;
+  AudDec *d = calloc(1, sizeof *d);
+  if (!d) return NULL;
+  d->c = avcodec_alloc_context3(cd);
+  d->pk = av_packet_alloc();
+  d->f = av_frame_alloc();
+  if (!d->c || !d->pk || !d->f) { aud_close(d); return NULL; }
+  if (extra && extraLen > 0 && extraLen < (1 << 20)) {
+    d->c->extradata = av_mallocz((size_t)extraLen + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!d->c->extradata) { aud_close(d); return NULL; }
+    memcpy(d->c->extradata, extra, (size_t)extraLen);
+    d->c->extradata_size = extraLen;
+  }
+  d->c->sample_rate = sampleRate > 0 ? sampleRate : 48000;
+  if (channels > 0) av_channel_layout_default(&d->c->ch_layout, channels);
+  d->c->thread_count = 1;
+  AVDictionary *o = NULL;
+  if (id == AV_CODEC_ID_DTS) av_dict_set(&o, "core_only", "1", 0);
+  else if (id == AV_CODEC_ID_TRUEHD || id == AV_CODEC_ID_MLP) av_dict_set(&o, "downmix", "5.1(side)", 0);
+  int r = avcodec_open2(d->c, cd, &o);
+  av_dict_free(&o);
+  if (r < 0) { aud_close(d); return NULL; }
+  return d;
+}
+
+static void aud_flush(void *h) {
+  AudDec *d = h;
+  if (!d) return;
+  if (d->c) avcodec_flush_buffers(d->c);
+  if (d->swr) swr_free(&d->swr);
+  d->swrRate = d->swrFmt = d->swrCh = 0;
+}
+
+static int aud_decode(void *h, const unsigned char *data, int len, float *out16k, int maxSamples) {
+  AudDec *d = h;
+  if (!d || !d->c || !data || len <= 0 || len > (4 << 20) || !out16k || maxSamples <= 0) return -1;
+  uint8_t *b = av_malloc((size_t)len + AV_INPUT_BUFFER_PADDING_SIZE);
+  if (!b) return -1;
+  memcpy(b, data, (size_t)len);
+  memset(b + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+  av_packet_unref(d->pk);
+  d->pk->data = b;
+  d->pk->size = len;
+  int r = avcodec_send_packet(d->c, d->pk);
+  d->pk->data = NULL;
+  d->pk->size = 0;
+  av_free(b);
+  if (r < 0 && r != AVERROR(EAGAIN)) return -1;
+
+  int total = 0;
+  AVChannelLayout outL = AV_CHANNEL_LAYOUT_MONO;
+  for (;;) {
+    r = avcodec_receive_frame(d->c, d->f);
+    if (r < 0) break;
+    AVFrame *f = d->f;
+    if (f->nb_samples > 0 && total < maxSamples) {
+      int ch = f->ch_layout.nb_channels > 0 ? f->ch_layout.nb_channels : 2;
+      int sr = f->sample_rate > 0 ? f->sample_rate : 48000;
+      if (!d->swr || d->swrRate != sr || d->swrFmt != f->format || d->swrCh != ch) {
+        swr_free(&d->swr);
+        if (swr_alloc_set_opts2(&d->swr, &outL, AV_SAMPLE_FMT_FLT, 16000,
+                                &f->ch_layout, (enum AVSampleFormat)f->format, sr, 0, NULL) < 0 ||
+            swr_init(d->swr) < 0) {
+          swr_free(&d->swr);
+          av_frame_unref(f);
+          return total > 0 ? total : -1;
+        }
+        d->swrRate = sr;
+        d->swrFmt = f->format;
+        d->swrCh = ch;
+      }
+      int want = swr_get_out_samples(d->swr, f->nb_samples);
+      if (want > maxSamples - total) want = maxSamples - total;
+      if (want > 0) {
+        uint8_t *dst[1] = { (uint8_t *)(out16k + total) };
+        int got = swr_convert(d->swr, dst, want, (const uint8_t **)f->extended_data, f->nb_samples);
+        if (got > 0) total += got;
+      }
+    }
+    av_frame_unref(f);
+  }
+  return total;
+}
+
+static const sbd_aud_api AUD_ = { aud_api, aud_open, aud_decode, aud_flush, aud_close };
+API const sbd_aud_api *sbd_aud_get(void) { return &AUD_; }
+#endif

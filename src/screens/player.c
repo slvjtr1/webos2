@@ -30,6 +30,7 @@
 #include <ctype.h>
 #include <strings.h>
 #include <time.h>
+#include <pthread.h>
 #include "core/p2p.h"
 #include "core/waitlines.h"
 #include "platform/plat.h"
@@ -38,9 +39,12 @@
 #include "core/seekprev.h"
 #include "core/mkvsubs.h"
 #include "core/voicesync.h"
+#include "core/sub_smart.h"
 #include "core/sub_rank.h"
 #include "core/picsubs.h"
 #include "core/best.h"
+#include "core/stall_guard.h"
+#include "core/storage_budget.h"
 #include "ui/source_badge.h"
 #include "core/trailer.h"
 #include "core/tmdb.h"
@@ -163,8 +167,8 @@ static struct {
   /* the sources tray's lists: one per addon serving the video (in the user's order), all asked as it opens; each stream
      read once as it comes (best_facts), the best fit for this TV among them all */
   struct { char vid[SB_VID]; struct { char name[96]; Stream *items; BestFacts *f; int n, st, nf, came; unsigned tok; Mo ia; } g[SRC_G]; int ng, on, bg, bi, seconds; unsigned revision; } srcs; /* st: 0 not asked, 1 asked (or came, its streams still being read: nf of n, came set), 2 shown, 3 came empty; ia: its rows fading in as they come; bg/bi: the best fit (-1 none) */
-  /* subs */ SubEntry *ext; int next_; int nExt, extLoading; char curSub[SB_SUB_URL + 8]; unsigned badSub[3]; int nBadSub, savingData;
-  struct { int list, automatic, trusted; char addon[64], lang[24]; } pick; Cue *cues; int ncues; double subDelay; VidTrack emb[16]; int nEmb; int autoSubDone; unsigned subReq; unsigned trSubTok; int locDone;
+  /* subs */ SubEntry *ext; int next_; int nExt, extLoading; char curSub[SB_SUB_URL + 8]; unsigned badSub[8]; int nBadSub, savingData;
+  struct { int list, automatic, trusted; char addon[64], lang[24]; } pick; Cue *cues; int ncues; double subDelay; VidTrack emb[16]; int nEmb; int autoSubDone, manualSubLock; unsigned subReq, trSubTok, syncGen; int locDone;
   int curAud; int autoAudDone; int didResume;
   /* sound this TV can't decode (DTS, TrueHD): when the DTS track started playing, the codecs refused on this stream (error
      200), what was said */ struct { double playAt, hidAt; char bad[4][16]; int nbad, said, gaveUp, switches;
@@ -182,6 +186,18 @@ static struct {
   int isP2p, resolving; double posTick; int mkvTracksOk, chapWant;
   Nudge nudge; double nameAt;
 } P;
+static StallGuard sg;
+static int sgInitialized, sgCurIdx = -1, sgPromptIdx = -1, sgHasCarryDelay = 0, sgPendingResync = 0;
+static double sgCheckAt = 0, sgCarryDelay = 0;
+static Stream sgStreamMap[64];
+static int sgResToHeight(const char *r) {
+  if (!r || !*r) return 0;
+  if (!strcmp(r, "4K")) return 2160;
+  if (!strcmp(r, "1440p")) return 1440;
+  if (!strcmp(r, "1080p")) return 1080;
+  if (!strcmp(r, "720p")) return 720;
+  return 480;
+}
 static MkvSession *mkv;            /* the subtitle reader of the stream playing (outside P: P starts over per source) */
 static unsigned p2pTok;
 static void close_player(int goNext, int goSim);
@@ -580,7 +596,7 @@ static void on_sub_cues(int status_, Cue *cues, int n, void *ud) {
   subs_free(cues, n);
   if (status_ <= 0 && !SL.retry) { SL.retry = 1; fprintf(stderr, "[subs] external: no answer, asking once more\n"); subs_load_lang(P.curSub + 4, P.pick.lang, on_sub_cues, (void *)(uintptr_t)SL.tok); return; } /* one network hiccup */
   fprintf(stderr, "[subs] external: failed (HTTP %d, %s)\n", status_, status_ >= 200 && status_ < 300 ? "nothing readable in it" : "no file");
-  if (P.pick.automatic && P.nBadSub < 3) {
+  if (P.pick.automatic && !P.manualSubLock && P.nBadSub < 8) {
     P.badSub[P.nBadSub++] = url_h(P.curSub + 4);
     snprintf(P.curSub, sizeof P.curSub, "off"); SL.wait = 0; P.autoSubDone = 0;
     auto_sub();
@@ -763,7 +779,7 @@ static int pick_external(const char *lang, const char *preferred) {
   return 1;
 }
 static void auto_sub_(void) {
-  if (P.autoSubDone || strcmp(P.curSub, "off")) return;
+  if (P.autoSubDone || P.manualSubLock || strcmp(P.curSub, "off")) return;
   const cJSON *sp = show_pref(); const char *pk = js_str(sp, "sk", ""), *pn = js_str(sp, "sn", "");
   { int pic = 0, txt = 0; for (int i = 0; i < P.nEmb && i < 16; i++) { if (embKind[i] == 3) pic = 1; else if (embKind[i]) txt = 1; }
     if (pic && (!txt || (!strcmp(pk, "emb") && *pn)) && P.mkvTracksOk && mkv && pics_here() && !picsubs_known()) { picWait = 1; return; } } /* (a picture track this choice may take: a moment, whether this app can draw it decides) */
@@ -855,12 +871,15 @@ static struct {
   double until, lastPos, delay;
   VoiceDrift drift;
 } VS;
+static int aud_list(VidTrack *ts, int max);
+static void smart_asr_cancel(void);
 static struct { SubSync *job; int phase; /* 0 idle, 1 waiting for the reference, 2 matching */ int stage; double t0, nextAt, center; char st[160]; double *base; int nbase;
   double initialDelay; int externalRef, quiet, autoWant; unsigned autoTok; double autoAt; /* quiet: the check of a subtitle the app chose by itself, unseen unless it fixes something */
   double f, d; /* the sync applied: line times = original * f + d */ } SY;
 /* a film time on the downloaded subtitle's own timeline (styled drawing): the sync applied undone; rate: its seconds per film second */
 static double sync_map(double t, double *rate) { if (SY.base && SY.nbase == P.ncues && SY.f > 0) { *rate = 1 / SY.f; return (t - SY.d) / SY.f; } *rate = 1; return t; }
 static void sync_stop(int keepTimes) {
+  smart_asr_cancel();
   voice_stop();
   memset(&VS, 0, sizeof VS);
   SY.autoWant = 0;
@@ -895,6 +914,137 @@ static int sync_apply(double factor, double shift) {
   return 1;
 }
 static int sync_track(void) { return P.curAud >= 0 ? P.curAud : video_audio_current(); }
+typedef struct {
+  Cue *cues, *ref;
+  int ncues, nref;
+  float *pcm;
+  int npcm;
+  double pcmStart;
+  char audLang[24], subLang[24];
+  unsigned tok, gen;
+  volatile int cancel, done;
+  SmartAlignResult res;
+} AsrSyncJob;
+static AsrSyncJob *g_asrJob;
+static pthread_mutex_t g_asrMu = PTHREAD_MUTEX_INITIALIZER;
+static void smart_asr_cancel(void) {
+  pthread_mutex_lock(&g_asrMu);
+  if (g_asrJob) g_asrJob->cancel = 1;
+  pthread_mutex_unlock(&g_asrMu);
+}
+static void aud_cur_lang(char *out, size_t cap) {
+  out[0] = 0;
+  if (P.dts.conv) {
+    MkvAudio ma[16]; int m = mkv ? mkv_audio_tracks(mkv, ma, 16) : 0;
+    int ord = P.dts.convOrd >= 0 && P.dts.convOrd < m ? P.dts.convOrd : 0;
+    if (m > 0) snprintf(out, cap, "%s", ma[ord].lang);
+    return;
+  }
+  VidTrack ts[16]; int n = aud_list(ts, 16), sel = sync_track();
+  for (int i = 0; i < n; i++) if (ts[i].idx == sel) { snprintf(out, cap, "%s", ts[i].lang); return; }
+  if (n == 1) snprintf(out, cap, "%s", ts[0].lang);
+}
+static void *asr_sync_worker(void *arg) {
+  AsrSyncJob *j = (AsrSyncJob *)arg;
+  plat_thread_background(8);
+  double dur = (double)j->npcm / SBA_SAMPLE_RATE;
+  sba_seg vad[64], asr[64];
+  int nv = 0, na = 0;
+  if (!j->cancel && smart_vad_available()) {
+    int r = smart_vad_analyze(j->pcm, j->npcm, j->pcmStart, NULL, vad, 64, NULL);
+    if (r > 0) nv = r;
+  }
+  int compat = smart_lang_compatible(j->audLang, j->subLang);
+  int can_text = (compat == 1) || (compat == 0 && j->ref && j->nref > 0);
+  if (!j->cancel && can_text && smart_asr_available() && nv > 0) {
+    int threads = plat_mem_total_mb() <= 1024 ? 1 : 2;
+    if (dur >= 16.0) {
+      int half = j->npcm / 2;
+      int r1 = smart_asr_transcribe_window(j->audLang, j->pcm, half, j->pcmStart, asr, 32, threads, &j->cancel);
+      if (r1 > 0) na += r1;
+      if (!j->cancel) {
+        int r2 = smart_asr_transcribe_window(j->audLang, j->pcm + half, j->npcm - half,
+                                             j->pcmStart + (double)half / SBA_SAMPLE_RATE,
+                                             asr + na, 64 - na, threads, &j->cancel);
+        if (r2 > 0) na += r2;
+      }
+    } else {
+      int r = smart_asr_transcribe_window(j->audLang, j->pcm, j->npcm, j->pcmStart, asr, 64, threads, &j->cancel);
+      if (r > 0) na = r;
+    }
+  }
+  if (!j->cancel) {
+    smart_align_safe(j->audLang, j->subLang, asr, na, vad, nv, j->pcmStart, dur,
+                     j->cues, j->ncues, j->ref, j->nref, &j->res);
+  }
+  __atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+static Cue *collect_audio_ref_cues(const char *audLang, double center, int *nout) {
+  *nout = 0;
+  if (!mkv || !audLang || !*audLang || !mkv_listed(mkv)) return NULL;
+  MkvTrack tr[16]; int nt = mkv_tracks(mkv, tr, 16), best = -1, bestN = 0;
+  double lo = center - SYNC_BEHIND_S, hi = center + SYNC_AHEAD_S;
+  for (int i = 0; i < nt; i++) {
+    if (!tr[i].text || tr[i].forced || strcasestr(tr[i].name, "commentary")) continue;
+    if (!subs_lang_match(tr[i].lang, audLang)) continue;
+    int c = mkv_lines_in(mkv, tr[i].n, lo, hi, NULL, 0, NULL, 0);
+    if (c > bestN) { bestN = c; best = tr[i].n; }
+  }
+  if (best < 0 || bestN < 4) return NULL;
+  int cap = bestN < 1500 ? bestN : 1500, tcap = cap * 96;
+  MkvLine *ml = malloc((size_t)cap * sizeof *ml);
+  char *tb = malloc((size_t)tcap);
+  Cue *rc = calloc((size_t)cap, sizeof *rc);
+  if (!ml || !tb || !rc) { free(ml); free(tb); free(rc); return NULL; }
+  int k = mkv_lines_in(mkv, best, lo, hi, ml, cap, tb, tcap);
+  if (k > cap) k = cap;
+  for (int i = 0; i < k; i++) { rc[i].s = ml[i].s; rc[i].e = ml[i].e; rc[i].t = strdup(ml[i].t); }
+  free(ml); free(tb);
+  *nout = k;
+  return rc;
+}
+static void free_cue_dup(Cue *c, int n) {
+  if (!c) return;
+  for (int i = 0; i < n; i++) free(c[i].t);
+  free(c);
+}
+static void start_smart_asr_job(double wstart, float *pcm, int npcm) {
+  pthread_mutex_lock(&g_asrMu);
+  int busy = g_asrJob != NULL;
+  pthread_mutex_unlock(&g_asrMu);
+  if (busy || hproxy_video_busy() || video_state() == VID_BUFFERING || !budget_previews_allowed()) {
+    free(pcm);
+    return;
+  }
+  char al[24] = ""; aud_cur_lang(al, sizeof al);
+  AsrSyncJob *j = calloc(1, sizeof *j);
+  Cue *xs = calloc((size_t)(P.ncues ? P.ncues : 1), sizeof *xs);
+  if (!j || !xs) { free(j); free(xs); free(pcm); return; }
+  int orig = SY.base && SY.nbase == P.ncues;
+  for (int i = 0; i < P.ncues; i++) {
+    xs[i].s = orig ? SY.base[2 * i] : P.cues[i].s;
+    xs[i].e = orig ? SY.base[2 * i + 1] : P.cues[i].e;
+    xs[i].t = strdup(P.cues[i].t ? P.cues[i].t : "");
+  }
+  j->cues = xs; j->ncues = P.ncues;
+  if (smart_lang_compatible(al, P.pick.lang) == 0)
+    j->ref = collect_audio_ref_cues(al, wstart, &j->nref);
+  j->pcm = pcm; j->npcm = npcm; j->pcmStart = wstart;
+  snprintf(j->audLang, sizeof j->audLang, "%s", al);
+  snprintf(j->subLang, sizeof j->subLang, "%s", P.pick.lang);
+  j->tok = SL.tok; j->gen = P.syncGen;
+  pthread_mutex_lock(&g_asrMu);
+  g_asrJob = j;
+  pthread_mutex_unlock(&g_asrMu);
+  pthread_t th;
+  if (pthread_create(&th, NULL, asr_sync_worker, j) == 0) pthread_detach(th);
+  else {
+    pthread_mutex_lock(&g_asrMu); g_asrJob = NULL; pthread_mutex_unlock(&g_asrMu);
+    free_cue_dup(j->cues, j->ncues); free_cue_dup(j->ref, j->nref); free(j->pcm); free(j);
+  }
+}
+static void voice_tick(void);
 static void voice_begin(void) {
   voice_stop();
   memset(&VS, 0, sizeof VS);
@@ -910,13 +1060,42 @@ static void voice_begin(void) {
   VS.on = voice_active() != 0;
   VS.until = now_() + 120;
 }
+static void smart_asr_poll(void) {
+  AsrSyncJob *doneJob = NULL;
+  pthread_mutex_lock(&g_asrMu);
+  if (g_asrJob && __atomic_load_n(&g_asrJob->done, __ATOMIC_ACQUIRE)) {
+    doneJob = g_asrJob;
+    g_asrJob = NULL;
+  }
+  pthread_mutex_unlock(&g_asrMu);
+  if (!doneJob) return;
+  if (!doneJob->cancel && P.open && doneJob->tok == SL.tok && doneJob->gen == P.syncGen && !strncmp(P.curSub, "ext:", 4)) {
+    SmartAlignResult *r = &doneJob->res;
+    if (r->cut_detected) {
+      snprintf(SY.st, sizeof SY.st, "%s", T("Scene edit mismatch: unchanged"));
+      fprintf(stderr, "[subsmart] scene edit mismatch detected (resid=%.2fs); subtitles unchanged\n", r->max_residual);
+      refresh_tray(4);
+    } else if (r->verified && sync_apply(r->factor, r->shift)) {
+      char n[24]; double sh = video_time() * (r->factor - 1.0) + r->shift;
+      snprintf(n, sizeof n, "%s%.1f", sh >= 0 ? "+" : "", sh);
+      snprintf(SY.st, sizeof SY.st, "%s %s", r->used_asr ? T("Synced") : T("Audio synced"), T1("{n} s", "n", n));
+      toast(SY.st, 3000, NULL);
+      refresh_tray(4);
+    }
+  }
+  free_cue_dup(doneJob->cues, doneJob->ncues);
+  free_cue_dup(doneJob->ref, doneJob->nref);
+  free(doneJob->pcm);
+  free(doneJob);
+}
 static void voice_tick(void) {
+  smart_asr_poll();
   if (!VS.on) return;
   double pos = video_time();
   if (!voice_active() || !mkv || !P.relay[0] || P.relayOff || P.dts.conv ||
       VS.track != sync_track() || P.subDelay != VS.delay || fabs(pos - VS.lastPos) > 6 ||
       (!VS.matched && now_() > VS.until)) {
-    voice_stop(); VS.on = 0;
+    voice_stop(); smart_asr_cancel(); VS.on = 0;
     if (!SY.phase && !VS.matched) sync_end(T("Not sure: unchanged"));
     return;
   }
@@ -924,6 +1103,11 @@ static void voice_tick(void) {
   if (SY.phase && !SY.externalRef) return;
   VoiceWindow w;
   if (!voice_take(&w) || fabs(w.start - pos) > 120) return;
+  float *pcm = NULL; int npcm = 0; double wstart = 0;
+  if (voice_take_audio(&wstart, &pcm, &npcm) && pcm) {
+    if (smart_asr_available() || smart_vad_available()) start_smart_asr_job(wstart, pcm, npcm);
+    else free(pcm);
+  }
   double delta, step;
   if (!voice_match(&w, P.cues, P.ncues, &delta)) { VS.drift.count = 0; return; }
   int first = !VS.matched;
@@ -1039,7 +1223,7 @@ static void sync_tick(void) {
 }
 
 /* ---- audio ---- */
-static void set_audio(int i) { P.curAud = i; video_select_audio(i); P.infoKey[0] = 0; }
+static void set_audio(int i) { P.curAud = i; P.syncGen++; smart_asr_cancel(); voice_stop(); video_select_audio(i); P.infoKey[0] = 0; }
 /* ---- sound this TV can't decode: DTS where it was seen failing (or not yet seen playing), TrueHD always (passed
    through to a receiver only), and any codec the TV refused on this stream (error 200: the picture plays on) ---- */
 static int aud_kind(const char *codec) { /* 1 DTS, 2 TrueHD, 0 another; the TV's names ("dts") and Matroska's ("A_DTS") alike */
@@ -1942,7 +2126,7 @@ static void tray_data(void) {
     { int sc = P.isTrailer ? 0 : player_sub_scope(); /* what the subtitles shown can't take: greyed, one line why (styled lines keep their colours and boxes; pictures, or lines the TV draws, take nothing) */
       if (sc) { for (int i = 0; i < cs->n; i++) { TItem *y = &cs->items[i]; if (y->tool && strcmp(y->u, "studio") && (strcmp(y->u, "assstyle") || sc == 2) && (sc == 2 || !strcmp(y->u, "color") || !strcmp(y->u, "bg") || !strcmp(y->u, "font") || !strcmp(y->u, "fontar"))) y->grey = 1; }
         x = col_add(cs, 0); snprintf(x->lb, 200, "%s", sc == 2 ? (sub_pictures() ? T("These subtitles are pictures: their look can\xe2\x80\x99t be changed.") : T("The TV draws these subtitles: their look can\xe2\x80\x99t be changed.")) : T("Styled subtitles keep their own fonts, colours and background.")); } }
-    if (!P.isTrailer && !strncmp(P.curSub, "ext:", 4)) { x = col_add(cd, 4); x->tool = 1; snprintf(x->lb, 200, "%s", T("Auto-sync")); snprintf(x->sub, 120, "%s", SY.st); snprintf(x->u, 1024, "sync"); } /* a downloaded subtitle: lined up with the file's own */
+    if (!P.isTrailer && !strncmp(P.curSub, "ext:", 4)) { x = col_add(cd, 4); x->tool = 1; snprintf(x->lb, 200, "%s", (VS.matched || (SY.base && SY.f > 0)) ? T("Re-sync") : T("Auto-sync")); snprintf(x->sub, 120, "%s", SY.st); snprintf(x->u, 1024, "sync"); } /* a downloaded subtitle: lined up with the file's own */
     x = col_add(cd, 4); x->tool = 1; snprintf(x->lb, 200, "%s", T("Adjust")); snprintf(x->sub, 120, "%s", T("While you watch")); snprintf(x->u, 1024, "dlyopen"); /* the small card at the top: the film stays in view */
     x = col_add(cd, 4); x->tool = 1; x->d = 0; snprintf(x->lb, 200, "%s", T("Reset")); snprintf(x->u, 1024, "dly"); }
     if (P.isTrailer) { /* one list: Off + the languages */ TCol *m = c1; for (int i = 0; i < c2->n; i++) if (c2->items[i].k == 4) { TItem *y = col_add(m, 4); *y = c2->items[i]; } free(c2->items); P.tray.cols[1] = P.tray.cols[2]; P.tray.cols[2] = P.tray.cols[3]; memset(&P.tray.cols[3], 0, sizeof P.tray.cols[3]); P.tray.ncols = 3; }
@@ -2044,10 +2228,10 @@ static void choose(TItem *it) {
   if (it->k == 4 && P.tray.kind == 4) {
     if (!strncmp(it->u, "lang:", 5)) { snprintf(P.subLang, sizeof P.subLang, "%s", it->u + 5); render_tray(0); if (P.tray.ncols > 1) { int r = first_on(P.tray.cols[1].items, P.tray.cols[1].n); if (r >= 0) { P.tray.c = 1; P.tray.r[1] = r; } } } /* its subtitles: the focus goes over */
     else if (it->tool && !strcmp(it->u, "assstyle")) { int on = strcmp(store_get("subsAssStyle", "styled"), "plain") != 0; store_set("subsAssStyle", on ? "plain" : "styled"); sound_play(SND_TOGGLE); fprintf(stderr, "[subs] styled %s (the tray)\n", on ? "off" : "on"); refresh_tray(4); } /* (ass_sync takes it on the next frame: styled tried again, the lines kept as read) */
-    else if (!strcmp(it->u, "off")) { subs_off(); show_pref_sub(); } else if (!strncmp(it->u, "emb:", 4)) { set_emb_sub(it->i); show_pref_sub(); } else if (it->tool && !strcmp(it->u, "studio")) { pstudio_open_film(); return; } else if (it->tool) { if (strcmp(it->u, "sync")) { TM.vkC = P.tray.c; snprintf(TM.vkU, sizeof TM.vkU, "%s", it->u); mo_set(&TM.vkA, 0); mo_to(&TM.vkA, 1, .2f, C_OUT, 0); } if (!strcmp(it->u, "sync")) sync_run(); else if (!strcmp(it->u, "dlyopen")) { dly_open(); return; } else if (!strcmp(it->u, "pos")) { pos_open(); return; } else if (!strcmp(it->u, "size") || !strcmp(it->u, "color") || !strcmp(it->u, "bg") || !strcmp(it->u, "bright") || !strcmp(it->u, "font") || !strcmp(it->u, "fontar")) { style_open(!strcmp(it->u, "size") ? 1 : !strcmp(it->u, "color") ? 2 : !strcmp(it->u, "bright") ? 4 : !strcmp(it->u, "font") ? 5 : !strcmp(it->u, "fontar") ? 6 : 3); return; } else if (!strcmp(it->u, "dly")) { P.subDelay = it->d ? (double)((int)((P.subDelay + it->d) * 10 + (P.subDelay + it->d >= 0 ? 0.5 : -0.5))) / 10 : 0; if (!it->d) sync_undo(); render_tray(0); } else adjust(it->u); }
+    else if (!strcmp(it->u, "off")) { P.manualSubLock = 1; subs_off(); show_pref_sub(); } else if (!strncmp(it->u, "emb:", 4)) { P.manualSubLock = 1; set_emb_sub(it->i); show_pref_sub(); } else if (it->tool && !strcmp(it->u, "studio")) { pstudio_open_film(); return; } else if (it->tool) { if (strcmp(it->u, "sync")) { TM.vkC = P.tray.c; snprintf(TM.vkU, sizeof TM.vkU, "%s", it->u); mo_set(&TM.vkA, 0); mo_to(&TM.vkA, 1, .2f, C_OUT, 0); } if (!strcmp(it->u, "sync")) sync_run(); else if (!strcmp(it->u, "dlyopen")) { dly_open(); return; } else if (!strcmp(it->u, "pos")) { pos_open(); return; } else if (!strcmp(it->u, "size") || !strcmp(it->u, "color") || !strcmp(it->u, "bg") || !strcmp(it->u, "bright") || !strcmp(it->u, "font") || !strcmp(it->u, "fontar")) { style_open(!strcmp(it->u, "size") ? 1 : !strcmp(it->u, "color") ? 2 : !strcmp(it->u, "bright") ? 4 : !strcmp(it->u, "font") ? 5 : !strcmp(it->u, "fontar") ? 6 : 3); return; } else if (!strcmp(it->u, "dly")) { P.syncGen++; sync_stop(1); P.subDelay = it->d ? (double)((int)((P.subDelay + it->d) * 10 + (P.subDelay + it->d >= 0 ? 0.5 : -0.5))) / 10 : 0; if (!it->d) sync_undo(); render_tray(0); } else adjust(it->u); }
     else if (it->ls) { const SubEntry *l = it->ls == 1 ? P.ext : P.adx; int n = it->ls == 1 ? P.nExt : P.nAdx, k = it->i; /* the row's entry (found again by its file if the list moved) */
       if (k < 0 || k >= n || strncmp(l[k].url, it->u, sizeof it->u - 1)) for (k = 0; k < n && strncmp(l[k].url, it->u, sizeof it->u - 1); k++) ; /* (the row keeps as much of the address as fits) */
-      if (k < n) { set_ext_sub(it->ls, &l[k]); show_pref_sub(); } }
+      if (k < n) { P.manualSubLock = 1; set_ext_sub(it->ls, &l[k]); show_pref_sub(); } }
   } else if (it->k == 4 && P.tray.kind == 3 && it->i >= 1000) { int ord = it->i - 1000; /* another track converted, from here */
     { MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16); if (ord >= 0 && ord < m) show_pref_aud(ma[ord].lang, NULL); }
     if (P.dts.conv == 2 && ord != P.dts.convOrd && ord >= 0) { P.dts.convOrd = ord; P.dts.conv = 1; P.dts.convAt = video_time(); P.dts.convT0 = now_();
@@ -2126,7 +2310,7 @@ static void live_card_draw(void);
 #define DLY_STEP 0.25
 static void dly_open(void) { close_tray(); P.osd = 0; P.mode = 4; P.dlyF = 0; mo_set(&P.dlyR, 0); mo_to(&P.dlyA, 1, .28f, C_OUT, 0); }
 static void dly_close(void) { P.mode = 0; mo_to(&P.dlyA, 0, .2f, C_EASE, 0); }
-static void dly_change(double d) { double v = P.subDelay + d; v = floor(v / DLY_STEP + 0.5) * DLY_STEP; if (v > 120) v = 120; if (v < -120) v = -120; P.subDelay = fabs(v) < 1e-6 ? 0 : v; P.dlyAt = now_(); fprintf(stderr, "[subs] delay %+.2f s\n", P.subDelay); }
+static void dly_change(double d) { P.syncGen++; sync_stop(1); double v = P.subDelay + d; v = floor(v / DLY_STEP + 0.5) * DLY_STEP; if (v > 120) v = 120; if (v < -120) v = -120; P.subDelay = fabs(v) < 1e-6 ? 0 : v; P.dlyAt = now_(); fprintf(stderr, "[subs] delay %+.2f s\n", P.subDelay); }
 static void dly_act(int i) { P.dlyF = i; mo_to(&P.dlyR, (float)i, .18f, C_OUT, 0);
   if (i == 0) dly_change(-DLY_STEP); else if (i == 1) dly_change(DLY_STEP); else if (i == 2) toggle(); else dly_close(); }
 static void dly_key(int k) {
@@ -2450,8 +2634,25 @@ void player_next_src(const char *label, int downloaded) { snprintf(nextSrc, size
 static void play_stream(const Stream *s, const char *vid, double startAt) {
   { extern int app_behind(void); if (app_behind()) awayHold = 0; } /* (a play started while behind, a phone's: it plays on) */
   if (!s->url[0]) { if (s->ext[0]) app_open_external(s->ext, s->name); return; } /* a page to open elsewhere: never played here */
+  if (p2p_budget_blocked() && (s->p2p || !strncmp(s->url, "p2p://", 6))) {
+    /* Offer/select non-torrent HTTP stream when 500 MB budget cannot fit the 24 MiB torrent floor */
+    for (int g = 0; g < P.srcs.ng; g++) {
+      for (int i = 0; i < P.srcs.g[g].n; i++) {
+        const Stream *alt = &P.srcs.g[g].items[i];
+        if (!alt->p2p && !strncmp(alt->url, "http", 4) && !P.srcs.g[g].f[i].out && P.srcs.g[g].f[i].rating != STREAM_UNSUPPORTED) {
+          toast(T("Storage budget full for torrent — using direct stream"), 3000, NULL);
+          s = alt; g = P.srcs.ng; break;
+        }
+      }
+    }
+  }
   if (!can_play(s)) { toast(T("Couldn’t start the torrent engine"), 2500, NULL); return; }
-  if (P.open && P.started && !P.closing && !P.isTrailer) { fprintf(stderr, "[player] another stream: the last one's run closed for the reports\n"); film_ctx(); } /* (a stream switched to mid-film: each stream's own run, never two mixed) */
+  if (P.open && P.started && !P.closing && !P.isTrailer) {
+    fprintf(stderr, "[player] another stream: the last one's run closed for the reports\n");
+    film_ctx();
+    if (startAt > 0) { sgCarryDelay = P.subDelay; sgHasCarryDelay = 1; }
+  }
+  if (!sgInitialized || !P.open) { sg_init(&sg, 0); sgInitialized = 1; sgCurIdx = 0; sgPromptIdx = -1; }
   int adopt = AD.on && !strcmp(AD.src, s->url) && !P.open; AD.on = 0;
   prepare(vid, startAt, 1); P.quiet = quietNext || adopt; quietNext = 0; P.adopt = adopt; adoptFull = adopt && AD.w >= SB_W - 1 && AD.h >= SB_H - 1; if (adopt) { mo_set(&P.artA, 0); growR[0] = AD.x; growR[1] = AD.y; growR[2] = AD.w; growR[3] = AD.h; growRad = AD.r > 0 ? AD.r : 26; } /* (switching channels: no art, the corner pill alone says it tunes) */
   snprintf(P.src, sizeof P.src, "%s", nextSrc); P.srcDl = nextDl; nextSrc[0] = 0; nextDl = 0; /* (this play's source line, or none: set once prepare has made the play's state) */
@@ -2621,7 +2822,7 @@ int player_cast_state(double *pos, double *du, char *title, int cap) {
   *pos = video_time(); *du = dur();
   return vs == VID_ENDED ? 4 : vs == VID_ERROR ? 5 : paused() ? 3 : vs == VID_LOADING || vs == VID_BUFFERING ? 1 : 2;
 }
-static void finish_close(void) { best_reset_skips(); if (hub_on() && hub_player_mode()) hub_close(); /* (one from Home stays: it is the page) */ { extern void detail_refresh_watched(void); detail_refresh_watched(); } /* the title page under it: its ticks as they are now */ sync_stop(0); gfx_target_free(&handSnap); mo_set(&handA, 0); if (!keepVideo && !P.exitFade) video_unload(); keepVideo = 0; /* (back into its preview: it plays on there) */ asssubs_close(); relay_drop(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } p2p_player_closed(); p2pTok++; metaTok++; P.open = 0; P.closing = 0; if (P.meta) cJSON_Delete(P.meta); P.meta = NULL; subs_free(P.cues, P.ncues); free(P.ext); free(P.adx); srcs_free(); cols_clear(); memset(&P, 0, sizeof P); sub_reset(); free(extAss); extAss = NULL; app_refresh_boards(); }
+static void finish_close(void) { P.syncGen++; sgInitialized = 0; sgPromptIdx = -1; sgHasCarryDelay = 0; sgPendingResync = 0; hproxy_prioritize_video(0); best_reset_skips(); if (hub_on() && hub_player_mode()) hub_close(); /* (one from Home stays: it is the page) */ { extern void detail_refresh_watched(void); detail_refresh_watched(); } /* the title page under it: its ticks as they are now */ sync_stop(0); smart_release_models(); gfx_target_free(&handSnap); mo_set(&handA, 0); if (!keepVideo && !P.exitFade) video_unload(); keepVideo = 0; /* (back into its preview: it plays on there) */ asssubs_close(); relay_drop(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } p2p_player_closed(); p2pTok++; metaTok++; P.open = 0; P.closing = 0; if (P.meta) cJSON_Delete(P.meta); P.meta = NULL; subs_free(P.cues, P.ncues); free(P.ext); free(P.adx); srcs_free(); cols_clear(); memset(&P, 0, sizeof P); sub_reset(); free(extAss); extAss = NULL; app_refresh_boards(); }
 static int closeNext, closeSim, closeArt; static double closeAt, closeT0; /* closeArt: closed on the loading screen (its line and words fade as the logo flies back) */
 /* what plays, for a crash report's context (core/crashrep.c reads the last such line): its kind, container, picture and
    sound, and torrent / HLS / direct / the phone's file; never a title or an address */
@@ -2637,7 +2838,9 @@ static void ctx_playing(void) { char info[96]; player_cast_info(info, sizeof inf
   crashrep_ctx("playing", "%s \xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 %s%s", kind, ext, info[0] ? info : "?", src, more); }
 /* a film's whole run for the reports ("[ctx] film ..."), at its end: how long, its bitrate against the link, stalls, the
    source and relay, the subtitles and how they were drawn, and a conversion's pace (how far ahead of the picture it kept) */
-static void film_ctx(void) { if (!P.open || P.isTrailer || !P.started) return; extern double best_net_mbps(void);
+static void film_ctx(void) { if (!P.open || P.isTrailer || !P.started) return;
+  best_record_outcome(P.saddon[0] ? P.saddon : P.st.url, !P.failed && P.played >= 20, P.stalls, P.httpSt == 0 && !P.live);
+  extern double best_net_mbps(void);
   double d = dur(), sz = P.st.size > 0 ? P.st.size : P.size, br = d > 0 && sz > 0 ? sz * 8 / d / 1e6 : 0, link = best_net_mbps();
   const char *src = P.isP2p ? "torrent" : P.isHls ? "hls" : P.srcDl ? "phone" : "direct";
   const char *sk = !strcmp(P.curSub, "off") || !P.curSub[0] ? "off" : !strncmp(P.curSub, "ext", 3) ? "downloaded" : !strncmp(P.curSub, "emb:", 4) ? (sub_pictures() ? (SL.tv ? "pictures by the TV" : "pictures by the app") : SL.tv ? "text by the TV" : "text by the app") : "other";
@@ -2957,13 +3160,87 @@ void player_tick(float dt) {
   if (!P.isTrailer && video_state() == VID_PLAYING && now_() - P.hdrAt >= 2) { P.hdrAt = now_(); char h[24] = ""; video_hdr(h, sizeof h); if (!h[0]) snprintf(h, sizeof h, "?"); /* the TV's own report, followed through the film: one string a change */
     if (strcmp(h, P.hdrNow) && P.hdrN < 6) { char tt[16]; fmt_time(video_time(), tt, sizeof tt); size_t l = strlen(P.hdrTrail); snprintf(P.hdrTrail + l, sizeof P.hdrTrail - l, "%s%s from %s", l ? ", " : "", h, tt); snprintf(P.hdrNow, sizeof P.hdrNow, "%s", h); P.hdrN++; } } /* (the converted stream plays: the reports' line says so) */
   sub_check(); ass_sync(); pics_sync(); fmt_probe_tick();
-  /* Keep optional preview reads off a starved connection. */
+  /* Keep optional preview reads off a starved connection, and drive 4-step stall recovery. */
   int holdPreview = P.dts.conv == 1;
+  if (P.started && !P.isTrailer && (vs == VID_BUFFERING || P.dts.conv == 1)) {
+    hproxy_prioritize_video(1);
+    holdPreview = 1;
+  } else {
+    hproxy_prioritize_video(0);
+  }
   if (P.savingData && P.started && !P.isP2p && !P.isTrailer && !paused()) {
     double buffered = video_buffered_end() - video_time();
     if (!P.live || vs == VID_BUFFERING || (buffered >= 0 && buffered < 8)) holdPreview = 1;
   }
   sp_hold(holdPreview);
+  if (sgHasCarryDelay && P.live) { P.subDelay = sgCarryDelay; sgHasCarryDelay = 0; sgPendingResync = 1; }
+  if (sgPendingResync && P.live && !P.closing && !SL.wait && P.ncues > 0) { sgPendingResync = 0; if (strcmp(P.curSub, "off")) sync_run(); }
+  if (P.started && !P.closing && !P.failed && !P.isTrailer && !live_title() && now_() - sgCheckAt >= 0.5) {
+    sgCheckAt = now_();
+    if (vs == VID_PLAYING && !paused() && P.live) sg_note_working(&sg, sgCurIdx, video_time());
+    SgCandidate sc[64]; int nsc = 0;
+    double d = dur();
+    for (int g = 0; g < P.srcs.ng && nsc < 64; g++) {
+      for (int i = 0; i < P.srcs.g[g].n && nsc < 64; i++) {
+        const Stream *cs = &P.srcs.g[g].items[i];
+        const BestFacts *bf = &P.srcs.g[g].f[i];
+        if (!cs->url[0] || !strcmp(cs->url, P.st.url)) {
+          if (!strcmp(cs->url, P.st.url)) sgCurIdx = nsc;
+        }
+        sgStreamMap[nsc] = *cs;
+        sc[nsc].idx = nsc;
+        sc[nsc].resHeight = sgResToHeight(best_res_of(cs->title[0] ? cs->title : bf->facts));
+        sc[nsc].sizeBytes = (long long)cs->size;
+        sc[nsc].durationSec = d;
+        sc[nsc].season = P.sk.isEp ? P.sk.se : 0;
+        sc[nsc].episode = P.sk.isEp ? P.sk.en : 0;
+        sc[nsc].supported = (!bf->out && bf->rating != STREAM_UNSUPPORTED);
+        sc[nsc].unverifiedCut = 0;
+        sc[nsc].label = cs->title[0] ? cs->title : cs->name;
+        nsc++;
+      }
+    }
+    double reqBps = (d > 60 && P.st.size > 0) ? ((double)P.st.size * 8.0 / d) : 0;
+    long long bufB = hproxy_cache_bytes(P.url);
+    SgSample smp = {
+      .nowSec = now_(),
+      .playing = (vs == VID_PLAYING),
+      .buffering = (vs == VID_BUFFERING),
+      .manualPaused = paused(),
+      .seeking = (now_() <= P.seekTxtUntil + 2.0),
+      .initialLoading = !P.live,
+      .liveOrTrailer = (P.isTrailer || live_title()),
+      .curIdx = sgCurIdx,
+      .curResHeight = sgResToHeight(P.res),
+      .curSizeBytes = (long long)P.st.size,
+      .curDurationSec = d,
+      .curSeason = P.sk.isEp ? P.sk.se : 0,
+      .curEpisode = P.sk.isEp ? P.sk.en : 0,
+      .curLabel = P.sname,
+      .netBps = hproxy_rx_bps(),
+      .requiredBps = reqBps,
+      .bufferAheadBytes = bufB > 0 ? bufB : 0,
+      .playbackErrorAfterSwitch = (vs == VID_ERROR && sg.activeSwitchIdx >= 0)
+    };
+    SgDecision dec = sg_step(&sg, &smp, sc, nsc);
+    if (dec.action == STALL_ACT_STEP1_RECOVER) {
+      sp_hold(1); best_pause_probes(1); hproxy_prioritize_video(1);
+    } else if ((dec.action == STALL_ACT_STEP2_LIGHTER_SAME || dec.action == STALL_ACT_STEP3_LOWER_RES ||
+                dec.action == STALL_ACT_ROLLBACK) && dec.targetIdx >= 0 && dec.targetIdx < nsc) {
+      double pos = video_time();
+      toast(T(dec.action == STALL_ACT_ROLLBACK ? "Reverting to previous working stream" :
+              dec.action == STALL_ACT_STEP2_LIGHTER_SAME ? "Switching to lighter stream" :
+              "Lowering resolution to reduce buffering"), 3000, NULL);
+      sgCurIdx = dec.targetIdx;
+      play_stream(&sgStreamMap[dec.targetIdx], P.vid, pos);
+      return;
+    } else if (dec.action == STALL_ACT_STEP3_PROMPT && dec.targetIdx >= 0 && dec.targetIdx < nsc) {
+      sgPromptIdx = dec.targetIdx;
+      toast(T("Frequent buffering — open Sources to choose another version"), 3800, NULL);
+    } else if (dec.action == STALL_ACT_EXHAUSTED) {
+      toast(T("Slow connection — no lighter compatible stream available"), 3500, NULL);
+    }
+  }
   if (P.pw.on && P.dts.conv) pw_end("a conversion: the film first"); /* (no previews-first wait while converting) */
   sk_tick(); loc_apply();
   if (P.started && !P.ldd && dur() > 0) P.ldd = 1; /* the length is known: the loading line fades before the picture comes */

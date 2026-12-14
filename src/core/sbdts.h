@@ -81,4 +81,15 @@ typedef struct {
   void  (*flush)(void *dec);       /* forget every earlier packet (a seek, or a chain decoded again from its start) */
   void  (*close)(void *dec);
 } sbd_sub_api;
+
+/* Audio packet decoder for smart subtitles VAD & short-window ASR (optional: looked up as "sbd_aud_get").
+   One compressed packet in, resampled 16 kHz mono float32 PCM [-1, 1] out. Not thread-safe per handle. */
+#define SBD_AUD_VERSION 1
+typedef struct {
+  int   (*api)(void);
+  void *(*open)(const char *codecId, const unsigned char *extra, int extraLen, int channels, int sampleRate);
+  int   (*decode)(void *dec, const unsigned char *data, int len, float *out16k, int maxSamples);
+  void  (*flush)(void *dec);
+  void  (*close)(void *dec);
+} sbd_aud_api;
 #endif

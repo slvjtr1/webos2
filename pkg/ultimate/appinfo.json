@@ -1,0 +1,17 @@
+{
+  "id": "tv.stremioorigin.ultimate",
+  "version": "10.0.0",
+  "vendor": "Stremio Origin",
+  "type": "native",
+  "main": "stremioorigin",
+  "title": "Stremio Origin Ultimate",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgImage": "bgImage.png",
+  "imageForRecents": "imageForRecents.png",
+  "bgColor": "#0b0714",
+  "iconColor": "#f59e0b",
+  "resolution": "1920x1080",
+  "requiredPermissions": ["all", "settings.query", "systemconfig.query", "application.launcher", "physicaldevice.query"],
+  "nativeLifeCycleInterfaceVersion": 2
+}
