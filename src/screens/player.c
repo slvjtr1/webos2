@@ -43,6 +43,7 @@
 #include "core/trailer.h"
 #include "core/tmdb.h"
 #include "core/audorig.h"
+#include "core/extaud.h"
 #include "core/parental.h"
 #include "ui/glass.h"
 #include "core/rating.h"
@@ -1131,6 +1132,7 @@ static void dts_conv_failed(const char *why) { /* the converted stream didn't pl
    to one that does, in the language of the default-audio setting, else the same language, else the first; with none,
    the reason is said once and the picture plays on */
 static void dts_tick(void) {
+  if (extaud_is_active()) return;
   if (P.dts.conv) { dts_conv_tick(); return; }
   if (!P.dts.dvTried && mkv_listed(mkv) && dv7_convert("read in the file's head")) return;
   if (P.isTrailer || P.dts.gaveUp) return;
@@ -1653,9 +1655,25 @@ static void swatch_draw(int which, int v, float cx, float cy, float r) {
 #define SRC_RW (SRC_W - 62)  /* a row */
 #define SRC_LH 630.0f        /* the list's window at most (the tray stays clear of the clock) */
 #define SRC_VH (fminf(SRC_LH, fmaxf(150.0f, SR.tot - 10))) /* the list's window: as tall as what is in it (groups folded, it shrinks), up to SRC_LH */
-static int src_tray(void) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; return ak == 2 || ak == 5; }
-static void srcs_free(void) { for (int i = 0; i < P.srcs.ng; i++) { free(P.srcs.g[i].items); free(P.srcs.g[i].f); } memset(&P.srcs, 0, sizeof P.srcs); P.srcs.bg = P.srcs.bi = -1; free(SR.r); SR.r = NULL; SR.n = SR.cap = 0; SR.idx = -1; }
+static int src_tray(void) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; return ak == 2 || ak == 5 || ak == 7; }
+static int ea_tray(void) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; return ak == 7; }
+static int ea_dly; /* 1 when the delay card (mode 4) adjusts external audio sync offset instead of subtitles */
+static ExtAudState eaLastSt; static char eaLastErr[160]; static char eaLastUrl[SB_URL_MAX];
+static int ea_same_url(const Stream *s, const char *u) { return s && s->url[0] && u && u[0] && !strcmp(s->url, u); }
 static void src_rows(void);
+static void ea_start_for(const Stream *s) {
+  double chaps[64]; int nc = P.nchap < 64 ? P.nchap : 64;
+  for (int i = 0; i < nc; i++) chaps[i] = P.chap[i].s;
+  ExtAudRef ref; memset(&ref, 0, sizeof ref);
+  ref.url = P.url; ref.hdrs = P.st.hdrs; ref.rhdrs = P.st.rhdrs;
+  ref.name = P.sname; ref.addon = P.saddon;
+  ref.curTime = video_time(); ref.duration = dur(); ref.fps = video_fps();
+  ref.isHls = P.isHls; ref.isLive = live_bcast();
+  ref.chaps = nc ? chaps : NULL; ref.nchaps = nc;
+  if (!extaud_start(s, &ref)) { if (ea_tray()) src_rows(); return; }
+  if (ea_tray()) src_rows();
+}
+static void srcs_free(void) { for (int i = 0; i < P.srcs.ng; i++) { free(P.srcs.g[i].items); free(P.srcs.g[i].f); } memset(&P.srcs, 0, sizeof P.srcs); P.srcs.bg = P.srcs.bi = -1; free(SR.r); SR.r = NULL; SR.n = SR.cap = 0; SR.idx = -1; }
 static void src_tabs(void);
 static void close_tray(void);
 static int src_find(unsigned tok) { if (!tok) return -1; for (int i = 0; i < P.srcs.ng; i++) if (P.srcs.g[i].tok == tok) return i; return -1; }
@@ -1701,23 +1719,39 @@ static void src_tabs(void) { int tot = 0; P.tray.ntabs = 0;
 #define SD_LH 31.0f
 #define SRC_RH (16 + SN_LH + 4 + SD_LH + 16)
 static SRow *sr_add(int k, int g, int i) { if (SR.n >= SR.cap) { int c = SR.cap ? SR.cap * 2 : 64; SRow *r = realloc(SR.r, c * sizeof *r); if (!r) return NULL; SR.r = r; SR.cap = c; } SRow *x = &SR.r[SR.n++]; memset(x, 0, sizeof *x); x->k = k; x->g = g; x->i = i; return x; }
-static int src_focusable(int i) { return i >= 0 && i < SR.n && (SR.r[i].k == 3 || SR.r[i].k == 6 || SR.r[i].k == 7); }
+static int src_focusable(int i) { if (i < 0 || i >= SR.n) return 0; int k = SR.r[i].k; return k == 3 || k == 6 || k == 7 || k == 8 || k == 9 || k == 10; }
 static int src_url_on(const Stream *s) { return s->url[0] && (!strcmp(s->url, P.url) || !strcmp(s->url, P.st.url) || !strcmp(s->url, P.alt)); }
 /* the one stream playing (an addon may list the same release twice: one only): its address first, its name when no address matches */
-static int src_playing(int *g, int *i) { if (P.tray.kind != 2 && P.tray.kind != -2) return 0;
+static int src_playing(int *g, int *i) { if (P.tray.kind != 2 && P.tray.kind != -2 && P.tray.kind != 7 && P.tray.kind != -7) return 0;
   for (int pass = 0; pass < 2; pass++) for (int a = 0; a < P.srcs.ng; a++) for (int b = 0; b < P.srcs.g[a].n; b++) { const Stream *s = &P.srcs.g[a].items[b];
     if (s->url[0] && (pass ? src_on(s) : src_url_on(s))) { *g = a; *i = b; return 1; } }
   return 0; }
 static int srcPG = -1, srcPI = -1; /* (the one playing, as the rows were laid out: its tag goes on it alone) */
 /* an addon's streams in its own order, the ones that won't play on this TV after the rest */
-static void src_add_group(int g) { int all = P.tray.tab == 0; /* (on All, what is pinned on top is not listed again) */
+static void src_add_group(int g) { int all = P.tray.tab == 0, ea = ea_tray(); /* (on All, what is pinned on top is not listed again) */
   for (int pass = 0; pass < 2; pass++) for (int i = 0; i < P.srcs.g[g].n; i++) if (P.srcs.g[g].items[i].url[0] && !!P.srcs.g[g].f[i].out == pass) {
-    if (all && ((g == srcPG && i == srcPI) || (g == P.srcs.bg && i == P.srcs.bi))) continue; sr_add(3, g, i); } }
+    if (all && !ea && ((g == srcPG && i == srcPI) || (g == P.srcs.bg && i == P.srcs.bi))) continue;
+    if (all && ea && g == srcPG && i == srcPI) continue;
+    sr_add(3, g, i); } }
 static void src_rows(void) {
   int fk = -1, fg = -1, fi = -1; if (SR.moved && src_focusable(SR.idx)) { fk = SR.r[SR.idx].k; fg = SR.r[SR.idx].g; fi = SR.r[SR.idx].i; }
   SR.n = 0; int tab = P.tray.tab, pg = -1, pi = -1, playing = src_playing(&pg, &pi); srcPG = playing ? pg : -1; srcPI = playing ? pi : -1;
-  if (tab == 0) { /* All: what plays now, the best fit, then every addon under its name */
+  int ea = ea_tray();
+  if (ea) {
+    /* Inline status / Cancel / Original audio control row, visible on every tab. */
+    if (extaud_is_preparing() || extaud_is_active() || extaud_error_text()[0]) sr_add(9, -1, 0);
+    if (playing && tab == 0) sr_add(10, pg, pi);
+    if (tab == 0) {
+      for (int g = 0; g < P.srcs.ng; g++) { int st = P.srcs.g[g].st; if (st == 3) continue; sr_add(5, g, -1);
+        if (st <= 1) { sr_add(1, g, 0); sr_add(1, g, 1); } else src_add_group(g); }
+      int any = 0; for (int i = 0; i < SR.n; i++) if (SR.r[i].k != 0) any = 1; if (!any) sr_add(0, -1, 0);
+    } else {
+      int g = tab - 1; if (g < P.srcs.ng) { int st = P.srcs.g[g].st;
+        if (st <= 1) { sr_add(1, g, 0); sr_add(1, g, 1); sr_add(1, g, 2); } else if (st == 3) sr_add(0, g, 0); else src_add_group(g); }
+    }
+  } else if (tab == 0) { /* All: what plays now, External audio entry, the best fit, then every addon under its name */
     if (playing) sr_add(6, pg, pi);
+    if (P.tray.kind == 2 && !P.isTrailer && !live_title()) sr_add(8, -1, 0);
     if (P.srcs.bg >= 0 && !(playing && pg == P.srcs.bg && pi == P.srcs.bi)) sr_add(7, P.srcs.bg, P.srcs.bi);
     for (int g = 0; g < P.srcs.ng; g++) { int st = P.srcs.g[g].st; if (st == 3) continue; sr_add(5, g, -1);
       if (st <= 1) { sr_add(1, g, 0); sr_add(1, g, 1); } else src_add_group(g); }
@@ -1727,6 +1761,7 @@ static void src_rows(void) {
   float y = 0;
   for (int i = 0; i < SR.n; i++) { SRow *r = &SR.r[i];
     if (r->k == 5) { y += i ? 18 : 4; r->h = 40; }
+    else if (r->k == 8 || r->k == 9 || r->k == 10) r->h = SRC_RH;
     else if (r->k == 3 || r->k == 6 || r->k == 7) r->h = SRC_RH + (P.srcs.g[r->g].f[r->i].warn[0] ? 4 + SD_LH : 0);
     else r->h = r->k == 1 ? SRC_RH : 64;
     r->y = y; y += r->h + (r->k == 5 ? 6 : 10); }
@@ -1737,7 +1772,32 @@ static void src_rows(void) {
 }
 static void src_choose(int i) {
   if (!src_focusable(i)) return; SRow r = SR.r[i];
+  if (r.k == 8) { /* Switch in-place into External audio source selection, keeping P.srcs loaded. */
+    P.tray.kind = 7; snprintf(P.tray.title, sizeof P.tray.title, "%s", T("External audio"));
+    SR.moved = 0; SR.idx = -1; mo_set(&SR.y, 0); src_rows(); return;
+  }
+  if (r.k == 9) {
+    if (extaud_is_preparing()) { extaud_cancel(); src_rows(); return; }
+    if (extaud_is_active()) { extaud_stop(0); P.infoKey[0] = 0; src_rows(); return; }
+    return;
+  }
+  if (r.k == 10) return; /* The currently playing video source: video stays playing. */
+  if (ea_tray()) {
+    if (r.k == 3) {
+      Stream s = P.srcs.g[r.g].items[r.i];
+      if (r.g == srcPG && r.i == srcPI) {
+        if (extaud_is_active()) extaud_stop(0);
+        else if (extaud_is_preparing()) extaud_cancel();
+        P.infoKey[0] = 0; src_rows(); return;
+      }
+      if (ea_same_url(&s, extaud_source_url()) && extaud_is_active()) { close_tray(); return; }
+      ea_start_for(&s);
+      return;
+    }
+    return;
+  }
   if (r.k == 6) { close_tray(); return; } /* (the one playing: nothing to change) */
+  extaud_stop(1);
   int same = P.tray.kind == 2; char v[SB_VID]; snprintf(v, sizeof v, "%s", same ? P.vid : P.tray.epvid); Stream s = P.srcs.g[r.g].items[r.i]; play_stream(&s, v, same && !wrong_file() ? video_time() : 0); /* (#102: not this film: the next source from the kept place) */
 }
 /* an episode not aired yet (its date after today): nothing to give away, and no still to blur */
@@ -1815,6 +1875,21 @@ static void tray_data(void) {
     x = col_add(cd, 4); x->tool = 1; snprintf(x->lb, 200, "%s", T("Adjust")); snprintf(x->sub, 120, "%s", T("While you watch")); snprintf(x->u, 1024, "dlyopen"); /* the small card at the top: the film stays in view */
     x = col_add(cd, 4); x->tool = 1; x->d = 0; snprintf(x->lb, 200, "%s", T("Reset")); snprintf(x->u, 1024, "dly"); }
     if (P.isTrailer) { /* one list: Off + the languages */ TCol *m = c1; for (int i = 0; i < c2->n; i++) if (c2->items[i].k == 4) { TItem *y = col_add(m, 4); *y = c2->items[i]; } free(c2->items); P.tray.cols[1] = P.tray.cols[2]; P.tray.cols[2] = P.tray.cols[3]; memset(&P.tray.cols[3], 0, sizeof P.tray.cols[3]); P.tray.ncols = 3; }
+  } else if (t.kind == 3 && extaud_is_active()) {
+    snprintf(P.tray.title, 300, "%s", T("External audio"));
+    ExtAudTrack et[16]; int en = extaud_tracks(et, 16), cur = extaud_current_track();
+    for (int i = 0; i < en; i++) {
+      TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4);
+      const char *ln = lang_name(et[i].lang);
+      if (*ln) snprintf(x->lb, 200, "%s", ln); else if (et[i].lang[0]) snprintf(x->lb, 200, "%s", et[i].lang); else if (et[i].title[0]) snprintf(x->lb, 200, "%s", et[i].title); else { char k[8]; snprintf(k, sizeof k, "%d", i + 1); snprintf(x->lb, 200, "%s %s", T("Audio"), k); }
+      char cu[16]; size_t q = 0; for (; et[i].codec[q] && q < 15; q++) cu[q] = (char)toupper((unsigned char)et[i].codec[q]); cu[q] = 0;
+      const char *chs = et[i].channels >= 8 ? " 7.1" : et[i].channels >= 6 ? " 5.1" : et[i].channels == 2 ? " 2.0" : et[i].channels == 1 ? " 1.0" : "";
+      snprintf(x->sub, 120, "%s%s · %s", cu, chs, T("External"));
+      x->i = 2000 + et[i].ord; x->on = et[i].ord == cur;
+    }
+    { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); snprintf(x->lb, 200, "%s", T("Sync offset")); char sb[48]; snprintf(sb, sizeof sb, "%+.2f s", extaud_offset()); snprintf(x->sub, 120, "%s", sb); x->i = 2998; x->tool = 1; }
+    { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); snprintf(x->lb, 200, "%s", T("Change source")); snprintf(x->sub, 120, "%s", extaud_source_addon()); x->i = 2997; x->tool = 1; }
+    { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); snprintf(x->lb, 200, "%s", T("Original audio")); snprintf(x->sub, 120, "%s", T("Restore video’s audio")); x->i = 2999; x->tool = 1; }
   } else if (t.kind == 3 && P.dts.conv) { snprintf(P.tray.title, 300, "%s", T("Audio")); MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16), on = P.dts.convOrd;
     /* converted here: the file's own tracks (another one is converted from the same moment) */
     if (on < 0) for (int i = 0; i < m; i++) if (aud_kind(ma[i].codec)) { on = i; break; }
@@ -1826,12 +1901,14 @@ static void tray_data(void) {
       else snprintf(x->sub, 120, "%s", ma[i].channels >= 6 ? T("Dolby Digital 5.1 (converted)") : T("Dolby Digital 2.0 (converted)"));
       x->i = 1000 + i; x->on = i == on; }
     if (!P.tray.n) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); snprintf(x->lb, 200, "%s", T("Dolby Digital 5.1 (converted)")); x->i = 1000 + on; x->on = 1; }
+    if (!P.isTrailer && !live_title()) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); snprintf(x->lb, 200, "%s", T("External audio")); snprintf(x->sub, 120, "%s", T("From another source")); x->i = 2997; x->tool = 1; }
   } else if (t.kind == 3) { snprintf(P.tray.title, 300, "%s", T("Audio")); VidTrack ts[16]; int n = aud_list(ts, 16); int sel = P.curAud >= 0 ? P.curAud : video_audio_current();
     /* the language is the name; the format (AC3 5.1, EAC3 Atmos...) the line under it */
     for (int i = 0; i < n; i++) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); const char *ln = lang_name(ts[i].lang);
       if (*ln) snprintf(x->lb, 200, "%s", ln); else if (ts[i].lang[0]) snprintf(x->lb, 200, "%s", ts[i].lang); else { char k[8]; snprintf(k, sizeof k, "%d", i + 1); snprintf(x->lb, 200, "%s %s", T("Audio"), k); }
       if (ts[i].name[0] && strcmp(ts[i].name, x->lb)) snprintf(x->sub, 120, "%s", ts[i].name); x->i = ts[i].idx; x->on = ts[i].idx == sel; }
     if (!n) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 0); snprintf(x->lb, 200, "%s", T("None")); }
+    if (!P.isTrailer && !live_title()) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); snprintf(x->lb, 200, "%s", T("External audio")); snprintf(x->sub, 120, "%s", T("From another source")); x->i = 2997; x->tool = 1; }
   } else if (t.kind == 6) { snprintf(P.tray.title, 300, "%s", T("Channels")); /* the line-up: a card each, the one playing marked */
     for (int i = 0; i < live_lineup_n() && P.tray.n < MAXROW; i++) { const LiveCh *c = live_lineup_item(i); TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 2);
       snprintf(x->lb, 200, "%s", c->name); snprintf(x->th, 512, "%s", c->poster); x->i = i; x->on = !strcmp(c->id, P.id); }
@@ -1854,8 +1931,9 @@ static void tray_data(void) {
       { char *p = strstr(x->th, "image.tmdb.org/t/p/"); if (p) { p += 19; char *q = strchr(p, '/'); if (q) { char rest[512]; snprintf(rest, sizeof rest, "%s", q); snprintf(p, 512 - (p - x->th), "w300%s", rest); } } }
       x->on = !strcmp(js_str(e, "id", ""), P.vid);
       if (sp) { int k = 0, w = 0; const cJSON *q; cJSON_ArrayForEach(q, P.videos) { if (q == e) { w = k < WATCH_MAX && wf[k]; break; } k++; } x->hid = !x->on && (!ep_unaired(e) || (*js_str(e, "thumbnail", "") && spoil_blurable(x->th))) && spoil_hidden(P.id, js_str(e, "id", ""), w, P.next.has ? P.next.vid : NULL); } } /* (no still: nothing to blur, never a grey card) */
-  } else if (t.kind == 2 || t.kind == 5) {
+  } else if (t.kind == 2 || t.kind == 5 || t.kind == 7) {
     if (t.kind == 2) snprintf(P.tray.title, 300, "%s", T("Sources"));
+    else if (t.kind == 7) snprintf(P.tray.title, 300, "%s", T("External audio"));
     srcs_begin(t.kind == 5 ? P.tray.epvid : P.vid); src_tabs(); src_rows();
   }
 }
@@ -1881,7 +1959,7 @@ static void render_tray(int fresh) {
 }
 static int subTab; /* the subtitle tab last used (kept while the app runs) */
 static void open_tray(int kind) {
-  if (kind != 2 && kind != 5) srcs_free(); else { mo_set(&SR.y, 0); mo_set(&SR.plA, 0); P.tray.tab = 0; SR.moved = 0; }
+  if (kind != 2 && kind != 5 && kind != 7) srcs_free(); else { mo_set(&SR.y, 0); mo_set(&SR.plA, 0); P.tray.tab = 0; SR.moved = 0; }
   P.mode = 2; memset(&P.tray.row, 0, sizeof P.tray.row); P.tray.kind = kind; P.tray.idx = -1; P.tray.zone = 0; P.tray.onBtn = 0; P.tray.n = 0; P.tray.ntabs = 0;
   if (kind == 1) P.tray.season = season_of(P.vid);
   if (kind == 4) { load_emb_tracks(); pics_preload(1); P.tray.tab = subTab; P.tray.zone = 1; } /* the subtitles open on their tabs (kept when there are any) */
@@ -1890,7 +1968,7 @@ static void open_tray(int kind) {
   /* it starts small at its button and grows (the closing motion is set by the classes, see css()) */
   mo_set(&P.tray.open, 0.12f); mo_set(&P.tray.openA, 0); mo_set(&P.tray.rowX, 0); mo_set(&P.tray.tabsX, 0); for (int i = 0; i < 4; i++) mo_set(&P.tray.colY[i], 0); mo_set(&P.tray.ringA, 0); P.tray.ringW = 0; for (int i = 0; i < 4; i++) mo_set(&P.tray.plA[i], 0);
 }
-static void tray_origin(void) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; int b = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 ? "src" : ak == 3 ? "aud" : "subs");
+static void tray_origin(void) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; int b = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 || ak == 7 ? "src" : ak == 3 ? "aud" : "subs");
   P.tray.ox = b >= 0 ? P.btns[b].x0 + P.btns[b].w / 2 : SB_W - 72 - 39; P.tray.oy = SB_H - 54 - 47; } /* its button's centre, measured again on close: the tray may have grown since */
 static void dly_open(void);
 static void pos_open(void);
@@ -1899,6 +1977,10 @@ static void close_tray(void) { if (P.tray.kind == 4) subTab = P.tray.tab; P.mode
 static void tray_back(void) {
   if (P.tray.onBtn) { close_tray(); return; }
   if (P.tray.zone == 1 && P.tray.idx >= 0) { P.tray.zone = 0; return; }
+  if (P.tray.kind == 7) {
+    if (extaud_is_preparing()) { extaud_cancel(); src_rows(); return; }
+    P.tray.kind = 2; snprintf(P.tray.title, sizeof P.tray.title, "%s", T("Sources")); SR.moved = 0; SR.idx = -1; mo_set(&SR.y, 0); src_rows(); return;
+  }
   if (P.tray.kind == 5) { srcs_free(); P.tray.kind = 1; P.tray.tab = P.tray.backTab; P.tray.season = P.tray.seasonList[P.tray.tab]; P.tray.zone = 0; render_tray(1); P.tray.idx = P.tray.backIdx; return; }
   close_tray();
 }
@@ -1913,10 +1995,18 @@ static void choose(TItem *it) {
   if (it->k == 4 && P.tray.kind == 4) {
     if (!strncmp(it->u, "lang:", 5)) { snprintf(P.subLang, sizeof P.subLang, "%s", it->u + 5); render_tray(0); if (P.tray.ncols > 1) { int r = first_on(P.tray.cols[1].items, P.tray.cols[1].n); if (r >= 0) { P.tray.c = 1; P.tray.r[1] = r; } } } /* its subtitles: the focus goes over */
     else if (it->tool && !strcmp(it->u, "assstyle")) { int on = strcmp(store_get("subsAssStyle", "styled"), "plain") != 0; store_set("subsAssStyle", on ? "plain" : "styled"); sound_play(SND_TOGGLE); fprintf(stderr, "[subs] styled %s (the tray)\n", on ? "off" : "on"); refresh_tray(4); } /* (ass_sync takes it on the next frame: styled tried again, the lines kept as read) */
-    else if (!strcmp(it->u, "off")) { subs_off(); show_pref_sub(); } else if (!strncmp(it->u, "emb:", 4)) { set_emb_sub(it->i); show_pref_sub(); } else if (it->tool && !strcmp(it->u, "studio")) { pstudio_open_film(); return; } else if (it->tool) { if (strcmp(it->u, "sync")) { TM.vkC = P.tray.c; snprintf(TM.vkU, sizeof TM.vkU, "%s", it->u); mo_set(&TM.vkA, 0); mo_to(&TM.vkA, 1, .2f, C_OUT, 0); } if (!strcmp(it->u, "sync")) sync_run(); else if (!strcmp(it->u, "dlyopen")) { dly_open(); return; } else if (!strcmp(it->u, "pos")) { pos_open(); return; } else if (!strcmp(it->u, "size") || !strcmp(it->u, "color") || !strcmp(it->u, "bg") || !strcmp(it->u, "bright") || !strcmp(it->u, "font") || !strcmp(it->u, "fontar")) { style_open(!strcmp(it->u, "size") ? 1 : !strcmp(it->u, "color") ? 2 : !strcmp(it->u, "bright") ? 4 : !strcmp(it->u, "font") ? 5 : !strcmp(it->u, "fontar") ? 6 : 3); return; } else if (!strcmp(it->u, "dly")) { P.subDelay = it->d ? (double)((int)((P.subDelay + it->d) * 10 + (P.subDelay + it->d >= 0 ? 0.5 : -0.5))) / 10 : 0; if (!it->d) sync_undo(); render_tray(0); } else adjust(it->u); }
+    else if (!strcmp(it->u, "off")) { subs_off(); show_pref_sub(); } else if (!strncmp(it->u, "emb:", 4)) { set_emb_sub(it->i); show_pref_sub(); } else if (it->tool && !strcmp(it->u, "studio")) { pstudio_open_film(); return; } else if (it->tool) { if (strcmp(it->u, "sync")) { TM.vkC = P.tray.c; snprintf(TM.vkU, sizeof TM.vkU, "%s", it->u); mo_set(&TM.vkA, 0); mo_to(&TM.vkA, 1, .2f, C_OUT, 0); } if (!strcmp(it->u, "sync")) sync_run(); else if (!strcmp(it->u, "dlyopen")) { ea_dly = 0; dly_open(); return; } else if (!strcmp(it->u, "pos")) { pos_open(); return; } else if (!strcmp(it->u, "size") || !strcmp(it->u, "color") || !strcmp(it->u, "bg") || !strcmp(it->u, "bright") || !strcmp(it->u, "font") || !strcmp(it->u, "fontar")) { style_open(!strcmp(it->u, "size") ? 1 : !strcmp(it->u, "color") ? 2 : !strcmp(it->u, "bright") ? 4 : !strcmp(it->u, "font") ? 5 : !strcmp(it->u, "fontar") ? 6 : 3); return; } else if (!strcmp(it->u, "dly")) { P.subDelay = it->d ? (double)((int)((P.subDelay + it->d) * 10 + (P.subDelay + it->d >= 0 ? 0.5 : -0.5))) / 10 : 0; if (!it->d) sync_undo(); render_tray(0); } else adjust(it->u); }
     else if (it->ls) { const SubEntry *l = it->ls == 1 ? P.ext : P.adx; int n = it->ls == 1 ? P.nExt : P.nAdx, k = it->i; /* the row's entry (found again by its file if the list moved) */
       if (k < 0 || k >= n || strncmp(l[k].url, it->u, sizeof it->u - 1)) for (k = 0; k < n && strncmp(l[k].url, it->u, sizeof it->u - 1); k++) ; /* (the row keeps as much of the address as fits) */
       if (k < n) { set_ext_sub(it->ls, &l[k]); show_pref_sub(); } }
+  } else if (it->k == 4 && P.tray.kind == 3 && it->i == 2997) {
+    open_tray(7); return;
+  } else if (it->k == 4 && P.tray.kind == 3 && it->i == 2998) {
+    ea_dly = 1; dly_open(); return;
+  } else if (it->k == 4 && P.tray.kind == 3 && it->i == 2999) {
+    extaud_stop(0); P.infoKey[0] = 0; render_tray(0); return;
+  } else if (it->k == 4 && P.tray.kind == 3 && it->i >= 2000 && it->i < 2016) {
+    extaud_select_track(it->i - 2000); P.infoKey[0] = 0; render_tray(0); return;
   } else if (it->k == 4 && P.tray.kind == 3 && it->i >= 1000) { int ord = it->i - 1000; /* another track converted, from here */
     { MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16); if (ord >= 0 && ord < m) show_pref_aud(ma[ord].lang, NULL); }
     if (P.dts.conv == 2 && ord != P.dts.convOrd && ord >= 0) { P.dts.convOrd = ord; P.dts.conv = 1; P.dts.convAt = video_time(); P.dts.convT0 = now_();
@@ -1951,7 +2041,7 @@ static int tray_key(int k) {
   if (P.tray.onBtn) { if (k == K_OK) close_tray(); else if (k == K_UP) P.tray.onBtn = 0; else if (k == K_LEFT || k == K_RIGHT) { close_tray(); P.bIdx = k == K_RIGHT ? (P.bIdx + 1 < P.nbtn ? P.bIdx + 1 : P.bIdx) : (P.bIdx > 0 ? P.bIdx - 1 : 0); } else if (k == K_BACK) close_tray(); return 1; }
   if (src_tray()) { /* the sources: Left / Right go from tab to tab wherever the focus is; Up from the first stream reaches the tabs */
     if (k == K_LEFT || k == K_RIGHT) { int to = P.tray.tab + (k == K_RIGHT ? 1 : -1); if (to >= 0 && to < P.tray.ntabs) { tray_tab(to); SR.moved = 0; } else nudge_start(&P.nudge, k); return 1; }
-    if (k == K_BACK) { if (P.tray.kind == 5) { P.tray.zone = 0; tray_back(); } else close_tray(); return 1; } /* (Back: out at once, from the tabs or the list) */
+    if (k == K_BACK) { if (P.tray.kind == 5 || P.tray.kind == 7) { P.tray.zone = 0; tray_back(); } else close_tray(); return 1; } /* (Back: out at once, from the tabs or the list) */
     if (P.tray.zone == 1) { int any = 0; for (int i = 0; i < SR.n; i++) if (src_focusable(i)) any = 1;
       if ((k == K_DOWN || k == K_OK) && any) P.tray.zone = 0; else if (k == K_DOWN) P.tray.onBtn = 1; else nudge_start(&P.nudge, k); return 1; }
     if (k == K_UP || k == K_DOWN) { int d = k == K_DOWN ? 1 : -1, j = -1; for (int i = SR.idx + d; i >= 0 && i < SR.n; i += d) if (src_focusable(i)) { j = i; break; }
@@ -1994,8 +2084,10 @@ static void live_card_draw(void);
    seen at once. Back or Done closes it (mode 4) ---- */
 #define DLY_STEP 0.25
 static void dly_open(void) { close_tray(); P.osd = 0; P.mode = 4; P.dlyF = 0; mo_set(&P.dlyR, 0); mo_to(&P.dlyA, 1, .28f, C_OUT, 0); }
-static void dly_close(void) { P.mode = 0; mo_to(&P.dlyA, 0, .2f, C_EASE, 0); }
-static void dly_change(double d) { double v = P.subDelay + d; v = floor(v / DLY_STEP + 0.5) * DLY_STEP; if (v > 120) v = 120; if (v < -120) v = -120; P.subDelay = fabs(v) < 1e-6 ? 0 : v; P.dlyAt = now_(); fprintf(stderr, "[subs] delay %+.2f s\n", P.subDelay); }
+static void dly_close(void) { ea_dly = 0; P.mode = 0; mo_to(&P.dlyA, 0, .2f, C_EASE, 0); }
+static void dly_change(double d) {
+  if (ea_dly) { double step = 0.05, v = extaud_manual_offset() + (d < 0 ? -step : step); v = floor(v / step + 0.5) * step; if (v > 30) v = 30; if (v < -30) v = -30; extaud_set_manual_offset(fabs(v) < 1e-6 ? 0 : v); P.infoKey[0] = 0; P.dlyAt = now_(); fprintf(stderr, "[extaud] manual offset %+.2f s\n", v); return; }
+  double v = P.subDelay + d; v = floor(v / DLY_STEP + 0.5) * DLY_STEP; if (v > 120) v = 120; if (v < -120) v = -120; P.subDelay = fabs(v) < 1e-6 ? 0 : v; P.dlyAt = now_(); fprintf(stderr, "[subs] delay %+.2f s\n", P.subDelay); }
 static void dly_act(int i) { P.dlyF = i; mo_to(&P.dlyR, (float)i, .18f, C_OUT, 0);
   if (i == 0) dly_change(-DLY_STEP); else if (i == 1) dly_change(DLY_STEP); else if (i == 2) toggle(); else dly_close(); }
 static void dly_key(int k) {
@@ -2036,7 +2128,7 @@ static void act(const char *id) {
 static void back(void) {
   if (P.closing) return;
   if (P.mode == 2) { tray_back(); return; }
-  if (P.mode == 4) { dly_close(); if (!P.isTrailer) { subTab = (P.nSubAddons > 0 || P.nAdx > 0) ? 2 : 1; open_tray(4); P.tray.zone = 2; P.tray.c = 1; TCol *c = &P.tray.cols[1]; for (int i = 0; i < c->n; i++) if (!strcmp(c->items[i].u, "dlyopen")) P.tray.r[1] = i; } return; } /* Back: the tray again, on Adjust */
+  if (P.mode == 4) { int wasEa = ea_dly; dly_close(); if (wasEa) { open_tray(3); return; } if (!P.isTrailer) { subTab = (P.nSubAddons > 0 || P.nAdx > 0) ? 2 : 1; open_tray(4); P.tray.zone = 2; P.tray.c = 1; TCol *c = &P.tray.cols[1]; for (int i = 0; i < c->n; i++) if (!strcmp(c->items[i].u, "dlyopen")) P.tray.r[1] = i; } return; } /* Back: the tray again, on Adjust */
   if (P.mode == 5) { int k = P.styK; pos_close(); if (!P.isTrailer) style_back(k); return; } /* Back: the tray again, on that style */
   if (P.mode == 6) { if (!hub_back()) { hub_close(); P.mode = 0; } return; }
   if (P.adopt && adoptFull && !P.failed && lpk_can_return(P.id) && (P.mode == 0 || P.mode == 1)) { hide_osd(); if (lpk_take_back(P.id)) { fprintf(stderr, "[player] back to All channels, the channel playing on behind it\n"); keepVideo = 1; adoptFull = 0; finish_close(); } else close_player(0, 0); return; } /* taken full screen from behind All channels: back there, playing on */
@@ -2314,6 +2406,7 @@ static void play_stream(const Stream *s, const char *vid, double startAt) {
   { extern int app_behind(void); if (app_behind()) awayHold = 0; } /* (a play started while behind, a phone's: it plays on) */
   if (!s->url[0]) { if (s->ext[0]) app_open_external(s->ext, s->name); return; } /* a page to open elsewhere: never played here */
   if (!can_play(s)) { toast(T("Couldn’t start the torrent engine"), 2500, NULL); return; }
+  extaud_stop(1);
   if (P.open && P.started && !P.closing && !P.isTrailer) { fprintf(stderr, "[player] another stream: the last one's run closed for the reports\n"); film_ctx(); } /* (a stream switched to mid-film: each stream's own run, never two mixed) */
   int adopt = AD.on && !strcmp(AD.src, s->url) && !P.open; AD.on = 0;
   prepare(vid, startAt, 1); P.quiet = quietNext || adopt; quietNext = 0; P.adopt = adopt; adoptFull = adopt && AD.w >= SB_W - 1 && AD.h >= SB_H - 1; if (adopt) { mo_set(&P.artA, 0); growR[0] = AD.x; growR[1] = AD.y; growR[2] = AD.w; growR[3] = AD.h; growRad = AD.r > 0 ? AD.r : 26; } /* (switching channels: no art, the corner pill alone says it tunes) */
@@ -2479,7 +2572,7 @@ int player_cast_state(double *pos, double *du, char *title, int cap) {
   *pos = video_time(); *du = dur();
   return vs == VID_ENDED ? 4 : vs == VID_ERROR ? 5 : paused() ? 3 : vs == VID_LOADING || vs == VID_BUFFERING ? 1 : 2;
 }
-static void finish_close(void) { picclean_stop(); if (hub_on() && hub_player_mode()) hub_close(); /* (one from Home stays: it is the page) */ { extern void detail_refresh_watched(void); detail_refresh_watched(); } /* the title page under it: its ticks as they are now */ sync_stop(0); gfx_target_free(&handSnap); mo_set(&handA, 0); if (!keepVideo) video_unload(); keepVideo = 0; /* (back into its preview: it plays on there) */ asssubs_close(); relay_drop(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } p2p_player_closed(); p2pTok++; metaTok++; P.open = 0; P.closing = 0; if (P.meta) cJSON_Delete(P.meta); P.meta = NULL; subs_free(P.cues, P.ncues); free(P.ext); free(P.adx); srcs_free(); cols_clear(); memset(&P, 0, sizeof P); sub_reset(); free(extAss); extAss = NULL; app_refresh_boards(); }
+static void finish_close(void) { extaud_stop(1); ea_dly = 0; picclean_stop(); if (hub_on() && hub_player_mode()) hub_close(); /* (one from Home stays: it is the page) */ { extern void detail_refresh_watched(void); detail_refresh_watched(); } /* the title page under it: its ticks as they are now */ sync_stop(0); gfx_target_free(&handSnap); mo_set(&handA, 0); if (!keepVideo) video_unload(); keepVideo = 0; /* (back into its preview: it plays on there) */ asssubs_close(); relay_drop(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } p2p_player_closed(); p2pTok++; metaTok++; P.open = 0; P.closing = 0; if (P.meta) cJSON_Delete(P.meta); P.meta = NULL; subs_free(P.cues, P.ncues); free(P.ext); free(P.adx); srcs_free(); cols_clear(); memset(&P, 0, sizeof P); sub_reset(); free(extAss); extAss = NULL; app_refresh_boards(); }
 static int closeNext, closeSim, closeArt; static double closeAt, closeT0; /* closeArt: closed on the loading screen (its line and words fade as the logo flies back) */
 /* what plays, for a crash report's context (core/crashrep.c reads the last such line): its kind, container, picture and
    sound, and torrent / HLS / direct / the phone's file; never a title or an address */
@@ -2567,6 +2660,15 @@ static void play_av(char *hdr, size_t hc, char *codec, size_t cc, char *chs, siz
   hdr[0] = codec[0] = chs[0] = 0;
   { char vh[32]; if (video_hdr(vh, sizeof vh) && vh[0] && strcasecmp(vh, "none")) snprintf(hdr, hc, "%s", !strncasecmp(vh, "dolby", 5) || !strncmp(vh, "DV", 2) ? "Dolby Vision" : vh); }
   if (!hdr[0]) { char h2[32]; hdr_of(P.sname, h2, sizeof h2); snprintf(hdr, hc, "%s%s", !strncmp(h2, "DV", 2) ? "Dolby Vision" : h2, !strncmp(h2, "DV", 2) ? h2 + 2 : ""); }
+  if (extaud_is_active()) {
+    ExtAudTrack et[16]; int en = extaud_tracks(et, 16), sel = extaud_current_track();
+    for (int i = 0; i < en; i++) if (et[i].ord == sel) {
+      char cu[16]; size_t q = 0; for (; et[i].codec[q] && q < 15; q++) cu[q] = (char)toupper((unsigned char)et[i].codec[q]); cu[q] = 0;
+      snprintf(codec, cc, "%s (%s)", cu[0] ? cu : "Audio", T("Ext"));
+      snprintf(chs, sc, "%s", et[i].channels >= 8 ? "7.1" : et[i].channels >= 6 ? "5.1" : et[i].channels == 2 ? "2.0" : et[i].channels == 1 ? "1.0" : "");
+      return;
+    }
+  }
   { VidTrack ts[16]; int nt = aud_list(ts, 16), sel = P.curAud >= 0 ? P.curAud : video_audio_current(); /* (aud_list: the codec and channels from the file where the TV leaves them out) */
     for (int i = 0; i < nt; i++) if (ts[i].idx == sel) { const char *c = ts[i].codec; if (!strncmp(c, "A_", 2)) c += 2; /* (the file's names: A_EAC3, A_DTS...) */
       const char *nm = !strcasecmp(c, "eac3") || !strcasecmp(c, "ec-3") || !strcasecmp(c, "e-ac-3") ? "EAC3" : !strcasecmp(c, "ac3") || !strcasecmp(c, "ac-3") ? "AC3" : !strcasecmp(c, "dts-hd") || !strncasecmp(c, "dts/ma", 6) ? "DTS-HD MA" : !strcasecmp(c, "dts-x") ? "DTS:X" : !strncasecmp(c, "dts", 3) ? "DTS" : !strcasecmp(c, "truehd") ? "TrueHD" : !strncasecmp(c, "aac", 3) || !strncasecmp(c, "mp4a", 4) ? "AAC" : !strcasecmp(c, "opus") ? "Opus" : !strcasecmp(c, "flac") ? "FLAC" : "";
@@ -2588,7 +2690,12 @@ static void info_update(void) {
   snprintf(key, sizeof key, "%s|%d|%d%s|%s|%d|%s|%s%s|%s", P.res ? P.res : "", P.curAud, P.pick.list, P.pick.addon, P.sizeTxt, P.nEmb, hdr, codec, chs, P.curSub); /* (the subtitle last: a long address must not push the rest out of the key) */ if (!strcmp(key, P.infoKey)) return;
   int first = !P.infoKey[0]; snprintf(P.infoKey, sizeof P.infoKey, "%s", key);
   char fmt[96]; snprintf(fmt, sizeof fmt, "%s%s%s", hdr, hdr[0] && codec[0] ? " · " : "", codec); /* the page's "  ·  " collapses to one space each side */
-  char aud[96] = ""; { VidTrack ts[16]; int nt = aud_list(ts, 16); int sel = P.curAud >= 0 ? P.curAud : video_audio_current(); for (int i = 0; i < nt; i++) if (ts[i].idx == sel) { const char *ln = lang_name(ts[i].lang); snprintf(aud, sizeof aud, "%s", *ln ? ln : ts[i].name); } }
+  char aud[96] = "";
+  if (extaud_is_active()) {
+    ExtAudTrack et[16]; int en = extaud_tracks(et, 16), sel = extaud_current_track();
+    for (int i = 0; i < en; i++) if (et[i].ord == sel) { const char *ln = lang_name(et[i].lang); snprintf(aud, sizeof aud, "%s · %s", *ln ? ln : T("External"), T("Ext")); break; }
+    if (!aud[0]) snprintf(aud, sizeof aud, "%s", T("External audio"));
+  } else { VidTrack ts[16]; int nt = aud_list(ts, 16); int sel = P.curAud >= 0 ? P.curAud : video_audio_current(); for (int i = 0; i < nt; i++) if (ts[i].idx == sel) { const char *ln = lang_name(ts[i].lang); snprintf(aud, sizeof aud, "%s", *ln ? ln : ts[i].name); } }
   if (chs[0]) { size_t l = strlen(aud); snprintf(aud + l, sizeof aud - l, "%s%s", l ? " " : "", chs); }
   char sub[140] = "";
   if (!strncmp(P.curSub, "emb:", 4)) { int nn = atoi(P.curSub + 4); for (int i = 0; i < P.nEmb; i++) if (P.emb[i].idx == nn) { char lb[120]; emb_label(i, lb, sizeof lb); snprintf(sub, sizeof sub, "%s · %s", lb, T("In the file")); } }
@@ -2683,7 +2790,7 @@ static void css(void) {
   else { mo_to(&P.tray.open, .12f, .26f, C_TROUT, 0); mo_to(&P.tray.openA, 0, .2f, C_EASE, .04f); }
 }
 static void foc_update(void) {
-  int fi = P.bIdx; if (P.mode == 2 && P.tray.kind) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; int b = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 ? "src" : ak == 3 ? "aud" : "subs"); if (b >= 0) fi = b; }
+  int fi = P.bIdx; if (P.mode == 2 && P.tray.kind) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; int b = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 || ak == 7 ? "src" : ak == 3 ? "aud" : "subs"); if (b >= 0) fi = b; }
   if (fi >= P.nbtn) fi = P.nbtn - 1; if (fi < 0) return;
   /* the focused button opens into a pill with its name: the others slide aside, the pill and the name follow (0.32 s) */
   int show = P.live && ((P.mode == 1 && P.row == 0) || P.mode == 2); float lw = show && P.btns[fi].lb[0] ? P.btns[fi].lw : 0;
@@ -2750,6 +2857,16 @@ void player_tick(float dt) {
   hand_tick(dt);
   subs_pump(); /* subtitle files and lists, fetched on their own threads */
   if (!P.open) return; video_pump(); sync_tick();
+  { double eaCh[64]; int eanc = P.nchap < 64 ? P.nchap : 64; for (int i = 0; i < eanc; i++) eaCh[i] = P.chap[i].s;
+    extaud_tick(dt, video_time(), dur(), video_fps(), video_state(), video_settling(), P.live, eanc ? eaCh : NULL, eanc);
+    ExtAudState est = extaud_state(); const char *eerr = extaud_error_text(), *eurl = extaud_source_url();
+    if (est != eaLastSt || strcmp(eerr, eaLastErr) || strcmp(eurl, eaLastUrl)) {
+      ExtAudState prev = eaLastSt; eaLastSt = est; snprintf(eaLastErr, sizeof eaLastErr, "%s", eerr); snprintf(eaLastUrl, sizeof eaLastUrl, "%s", eurl);
+      P.infoKey[0] = 0;
+      if (src_tray()) src_rows();
+      if (P.tray.kind == 3) render_tray(0);
+      if (est == EA_ACTIVE && prev != EA_ACTIVE) { char sm[96]; extaud_summary(sm, sizeof sm); toast(sm[0] ? sm : T("External audio synced"), 3000, NULL); }
+    } }
   css();
   Mo *mo[] = { &P.pgA, &P.pgY, &P.in, &P.artA, &P.ttlA, &P.ttlX, &P.ttlY, &P.barA, &P.barY, &P.btnA, &P.btnY, &P.topR, &P.topY, &P.dim, &P.dimT, &P.vig, &P.pzA, &P.bufA, &P.lnA, &P.pwA, &P.pwF, &P.skA, &P.skS, &P.knA,
     &P.prA, &P.prY, &P.prB, &P.subB, &P.ccS, &P.dlyA, &P.dlyR, &P.posA, &P.p2pA, &P.srcA, &P.focX, &P.focY, &P.focW, &P.focH, &P.focA, &P.tipA, &P.hvA, &P.tray.open, &P.tray.openA, &P.tray.rowX, &P.tray.tabsX, &P.tray.ringX, &P.tray.ringY, &P.tray.ringA, &RL.t };
@@ -3318,7 +3435,7 @@ static void draw_osd(void) {
     bar_draw(&b); } /* (the bar itself: bar_draw, above) */
   /* the buttons: one accent pill slides under the focused one and its name fades in */
   if (P.btnA.v > 0.001f) { gfx_opacity_push(P.btnA.v); gfx_offset_push(nudge_x(&P.nudge) * (P.mode == 1 && P.row == 0), P.btnY.v);
-    int fi = P.mode == 1 && P.row == 0 ? P.bIdx : -1; if (P.mode == 2 && P.tray.kind) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; fi = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 ? "src" : ak == 3 ? "aud" : "subs"); }
+    int fi = P.mode == 1 && P.row == 0 ? P.bIdx : -1; if (P.mode == 2 && P.tray.kind) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind; fi = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 || ak == 7 ? "src" : ak == 3 ? "aud" : "subs"); }
     float fa = P.focA.v * fminf(1, kf(P.focFadeAt, .24f, C_EASE, 0));
     { static float sv, lx; lglass_stretch(&sv, &lx, P.focX.v, app_dt()); /* the lit button: accent glass that stretches as it glides and settles round */
       if (fa > 0.001f) { float w0 = P.focW.v, h0 = P.focH.v, sw = w0 * (1 + 0.16f * sv), sh = h0 * (1 - 0.08f * sv), px = P.focX.v + w0 / 2 - sw / 2, py = P.focY.v + h0 / 2 - sh / 2; lglass_accent(px, py, sw, sh, sh / 2, fa);
@@ -3466,12 +3583,86 @@ static void draw_srcs(float ix, float top, float W) {
       if (P.srcs.g[r->g].st == 2) { char n[12]; snprintf(n, sizeof n, "%d", src_count(r->g)); text_draw(n, RW - 22, ty, 20, 700, WHITE_A(120), 0, 0, ALIGN_RIGHT); } }
     else if (r->k == 1) { gfx_rrect(0, y, RW, h, 20, WHITE_A(9)); ph_text(22, y + 16, (RW - 44) * (r->i ? 0.34f : 0.46f), 1, SN_PX, SN_LH, ALIGN_LEFT); ph_text(22, y + 16 + SN_LH + 4, (RW - 44) * (r->i ? 0.62f : 0.78f), 1, SD_PX, SD_LH, ALIGN_LEFT); }
     else if (r->k == 0) text_draw(T("No streams found."), 22, y + (h - text_line_height(25)) / 2, 25, 400, WHITE_A(191), 0, RW - 44, ALIGN_LEFT);
+    else if (r->k == 8) { /* External audio entry row in Sources tray */
+      float l1 = y + 16 + (SN_LH - LN) / 2, l2 = y + 16 + SN_LH + 4 + (SD_LH - LD) / 2;
+      if (!f) gfx_rrect(0, y, RW, h, 20, WHITE_A(16));
+      if (extaud_is_active() && !f) gfx_ring(0, y, RW, h, 20, 2, acc_a(0.75f));
+      icon_draw("p_aud", 22, y + 16 + (SN_LH - 26) / 2, 26, ACC3);
+      text_draw(T("External audio"), 22 + 36, l1, SN_PX, 700, ACC3, 0.2f, RW - 160, ALIGN_LEFT);
+      char sub[220];
+      if (extaud_is_preparing()) snprintf(sub, sizeof sub, "%s", extaud_stage_text());
+      else if (extaud_is_active()) { char sm[96]; extaud_summary(sm, sizeof sm); snprintf(sub, sizeof sub, "%s%s%s", extaud_source_addon(), extaud_source_addon()[0] && sm[0] ? "  \xc2\xb7  " : "", sm); }
+      else snprintf(sub, sizeof sub, "%s", T("Keep this video, use audio from another source"));
+      text_draw(sub, 22, l2, SD_PX, 500, WHITE_A(210), 0, RW - 44, ALIGN_LEFT);
+      if (extaud_is_active() || extaud_is_preparing()) {
+        const char *tg = extaud_is_preparing() ? T("Syncing") : T("Active");
+        float tw = text_width(tg, 19, 800, 0.8f) + 26, th = 8 + text_line_height(19);
+        gfx_rrect(RW - 22 - tw, y + 16 + SN_LH / 2 - th / 2, tw, th, 11, ACC);
+        text_draw(tg, RW - 22 - tw + 13, y + 16 + SN_LH / 2 - th / 2 + 4, 19, 800, ACC_FG, 0.8f, 0, ALIGN_LEFT);
+      }
+    }
+    else if (r->k == 9) { /* Inline status / Cancel / Original / Error row in External audio tray */
+      float l1 = y + 16 + (SN_LH - LN) / 2, l2 = y + 16 + SN_LH + 4 + (SD_LH - LD) / 2;
+      int prep = extaud_is_preparing(), actv = extaud_is_active();
+      const char *err = extaud_error_text();
+      if (!f) gfx_rrect(0, y, RW, h, 20, prep ? acc_a(0.18f) : err[0] && !actv ? RGBA(255, 110, 90, 32) : WHITE_A(16));
+      if (prep) {
+        float cx = 22 + 12, cy = y + 16 + SN_LH / 2;
+        gfx_ring(cx - 11, cy - 11, 22, 22, 11, 3, WHITE_A(56));
+        float ph = clock_ph(0.9) * 6.2832f;
+        for (int q = 0; q <= 8; q++) { float an = ph - 2.356f + 1.5708f * q / 8; gfx_circle(cx + cosf(an) * 9.5f, cy + sinf(an) * 9.5f, 1.5f, ACC2); }
+        text_draw(extaud_stage_text()[0] ? extaud_stage_text() : T("Synchronizing audio…"), 22 + 36, l1, SN_PX, 700, WHITE_A(255), 0.1f, RW - 200, ALIGN_LEFT);
+        text_draw(T("Video keeps playing · Press OK to cancel"), 22, l2, SD_PX, 400, WHITE_A(190), 0, RW - 160, ALIGN_LEFT);
+        const char *ct = T("Cancel"); float tw = text_width(ct, 20, 800, 0.6f) + 28, th = 10 + text_line_height(20);
+        gfx_rrect(RW - 22 - tw, y + h / 2 - th / 2, tw, th, th / 2, f ? ACC : WHITE_A(34));
+        text_draw(ct, RW - 22 - tw / 2, y + h / 2 - text_line_height(20) / 2, 20, 800, f ? ACC_FG : WHITE_A(245), 0.6f, 0, ALIGN_CENTER);
+      } else if (err[0] && !actv) {
+        icon_draw("minus", 22, y + 16 + (SN_LH - 24) / 2, 24, CORAL);
+        text_draw(err, 22 + 34, l1, SN_PX, 700, CORAL, 0, RW - 76, ALIGN_LEFT);
+        text_draw(T("Previous audio preserved · choose another source"), 22, l2, SD_PX, 400, WHITE_A(185), 0, RW - 44, ALIGN_LEFT);
+      } else if (actv) {
+        char sm[96]; extaud_summary(sm, sizeof sm);
+        icon_draw("check", 22, y + 16 + (SN_LH - 24) / 2, 24, ACC2);
+        text_draw(extaud_source_name()[0] ? extaud_source_name() : T("External audio active"), 22 + 34, l1, SN_PX, 700, ACC3, 0.1f, RW - 220, ALIGN_LEFT);
+        if (err[0]) text_draw(err, 22, l2, SD_PX, 500, CORAL, 0, RW - 200, ALIGN_LEFT);
+        else text_draw(sm[0] ? sm : T("Synced"), 22, l2, SD_PX, 500, WHITE_A(210), 0, RW - 200, ALIGN_LEFT);
+        const char *ot = T("Original audio"); float tw = text_width(ot, 20, 800, 0.4f) + 28, th = 10 + text_line_height(20);
+        gfx_rrect(RW - 22 - tw, y + h / 2 - th / 2, tw, th, th / 2, f ? ACC : WHITE_A(34));
+        text_draw(ot, RW - 22 - tw / 2, y + h / 2 - text_line_height(20) / 2, 20, 800, f ? ACC_FG : WHITE_A(245), 0.4f, 0, ALIGN_CENTER);
+      }
+    }
+    else if (r->k == 10) { /* Currently playing video source pinned at top of External audio tray */
+      float l1 = y + 16 + (SN_LH - LN) / 2, l2 = y + 16 + SN_LH + 4 + (SD_LH - LD) / 2;
+      const Stream *st = &P.srcs.g[r->g].items[r->i]; const BestFacts *bf = &P.srcs.g[r->g].f[r->i];
+      const char *nm = st->name[0] ? st->name : st->addon; char first[200]; { const char *e = strchr(nm, '\n'); snprintf(first, sizeof first, "%.*s", e ? (int)(e - nm) : (int)strlen(nm), nm); }
+      if (!f) gfx_rrect(0, y, RW, h, 20, WHITE_A(11));
+      icon_draw("play", 22, y + 16 + (SN_LH - 24) / 2, 24, WHITE_A(210));
+      text_draw(T("Video source (keeps playing)"), 22 + 34, l1, SN_PX, 700, WHITE_A(235), 0.1f, RW - 200, ALIGN_LEFT);
+      char ln[300]; snprintf(ln, sizeof ln, "%s%s%s", bf->facts[0] ? bf->facts : first, bf->meta[0] ? "  \xc2\xb7  " : "", bf->meta);
+      text_draw(ln, 22, l2, SD_PX, 500, WHITE_A(170), 0, RW - 44, ALIGN_LEFT);
+      const char *vt = T("Video"); float tw = text_width(vt, 19, 800, 0.8f) + 24, th = 8 + text_line_height(19);
+      gfx_ring(RW - 22 - tw, y + 16 + SN_LH / 2 - th / 2, tw, th, 11, 1.5f, WHITE_A(120));
+      text_draw(vt, RW - 22 - tw / 2, y + 16 + SN_LH / 2 - text_line_height(19) / 2, 19, 800, WHITE_A(210), 0.8f, 0, ALIGN_CENTER);
+    }
     else { /* a stream: its facts in the accent and what it is on the right; its release under it; what matters here in coral */
       const Stream *st = &P.srcs.g[r->g].items[r->i]; const BestFacts *bf = &P.srcs.g[r->g].f[r->i]; int on = r->g == srcPG && r->i == srcPI;
-      if (bf->out && !f) gfx_opacity_push(0.5f);
-      if (!f) gfx_rrect(0, y, RW, h, 20, WHITE_A(11)); if (on && !f && r->k != 6) gfx_ring(0, y, RW, h, 20, 2, acc_a(0.7f));
+      int ea = ea_tray(), eaAct = ea && extaud_is_active() && ea_same_url(st, extaud_source_url()), eaPend = ea && extaud_is_preparing() && ea_same_url(st, extaud_pending_url());
+      int isP2pSrc = ea && !strncmp(st->url, "p2p://", 6);
+      if ((bf->out || isP2pSrc) && !f && !eaAct) gfx_opacity_push(0.5f);
+      if (!f) gfx_rrect(0, y, RW, h, 20, WHITE_A(11));
+      if ((eaAct || (!ea && on && r->k != 6)) && !f) gfx_ring(0, y, RW, h, 20, 2, acc_a(0.7f));
       float l1 = y + 16 + (SN_LH - LN) / 2, l2 = y + 16 + SN_LH + 4 + (SD_LH - LD) / 2, right = RW - 22;
-      if (on && r->k != 6) { float nw; const char *now = playing_tag(&nw); gfx_rrect(right - nw, y + 16 + SN_LH / 2 - (8 + text_line_height(20)) / 2, nw, 8 + text_line_height(20), 11, ACC); text_draw(now, right - nw + 13, y + 16 + SN_LH / 2 - (8 + text_line_height(20)) / 2 + 4, 20, 800, ACC_FG, 1, 0, ALIGN_LEFT); right -= nw + 16; }
+      if (eaAct || eaPend) {
+        const char *tg = eaPend ? T("Syncing") : T("Active");
+        float nw = text_width(tg, 20, 800, 0.8f) + 26, nh = 8 + text_line_height(20);
+        gfx_rrect(right - nw, y + 16 + SN_LH / 2 - nh / 2, nw, nh, 11, ACC);
+        text_draw(tg, right - nw + 13, y + 16 + SN_LH / 2 - nh / 2 + 4, 20, 800, ACC_FG, 0.8f, 0, ALIGN_LEFT); right -= nw + 16;
+      } else if (ea && on) {
+        const char *tg = T("Video");
+        float nw = text_width(tg, 20, 800, 0.8f) + 26, nh = 8 + text_line_height(20);
+        gfx_ring(right - nw, y + 16 + SN_LH / 2 - nh / 2, nw, nh, 11, 1.5f, WHITE_A(120));
+        text_draw(tg, right - nw + 13, y + 16 + SN_LH / 2 - nh / 2 + 4, 20, 800, WHITE_A(220), 0.8f, 0, ALIGN_LEFT); right -= nw + 16;
+      } else if (on && r->k != 6) { float nw; const char *now = playing_tag(&nw); gfx_rrect(right - nw, y + 16 + SN_LH / 2 - (8 + text_line_height(20)) / 2, nw, 8 + text_line_height(20), 11, ACC); text_draw(now, right - nw + 13, y + 16 + SN_LH / 2 - (8 + text_line_height(20)) / 2 + 4, 20, 800, ACC_FG, 1, 0, ALIGN_LEFT); right -= nw + 16; }
       const char *nm = st->name[0] ? st->name : st->addon; char first[200]; { const char *e = strchr(nm, '\n'); snprintf(first, sizeof first, "%.*s", e ? (int)(e - nm) : (int)strlen(nm), nm); }
       if (r->k == 6 || r->k == 7) { /* pinned: what it is, then its facts and size */
         const char *lb = r->k == 6 ? T("Now playing") : T("Best fit for this TV"); icon_draw("play", 22, y + 16 + (SN_LH - 26) / 2, 26, ACC3);
@@ -3480,9 +3671,9 @@ static void draw_srcs(float ix, float top, float W) {
       else {
         float mw = bf->meta[0] ? text_width(bf->meta, SD_PX, 600, 0) : 0; if (mw) text_draw(bf->meta, right, l1 + (LN - LD) / 2, SD_PX, 600, WHITE_A(185), 0, 0, ALIGN_RIGHT);
         text_draw(bf->facts[0] ? bf->facts : first, 22, l1, SN_PX, 700, bf->facts[0] ? ACC3 : WHITE_A(240), 0.2f, right - 22 - (mw ? mw + 24 : 0), ALIGN_LEFT);
-        char rl[300]; snprintf(rl, sizeof rl, "%s", bf->rel[0] ? bf->rel : bf->facts[0] ? first : st->addon); text_draw(rl, 22, l2, SD_PX, 400, WHITE_A(155), 0, RW - 44, ALIGN_LEFT); }
-      if (bf->warn[0]) { float wy = y + 16 + SN_LH + 4 + SD_LH + 4; icon_draw("minus", 22, wy + (SD_LH - 22) / 2, 22, CORAL); text_draw(bf->warn, 22 + 32, wy + (SD_LH - text_line_height(22)) / 2, 22, 700, CORAL, 0, RW - 44 - 32, ALIGN_LEFT); }
-      if (bf->out && !f) gfx_opacity_pop(); }
+        char rl[300]; snprintf(rl, sizeof rl, "%s", isP2pSrc ? T("Direct or debrid source required for external audio") : bf->rel[0] ? bf->rel : bf->facts[0] ? first : st->addon); text_draw(rl, 22, l2, SD_PX, 400, WHITE_A(155), 0, RW - 44, ALIGN_LEFT); }
+      if (bf->warn[0] && !isP2pSrc) { float wy = y + 16 + SN_LH + 4 + SD_LH + 4; icon_draw("minus", 22, wy + (SD_LH - 22) / 2, 22, CORAL); text_draw(bf->warn, 22 + 32, wy + (SD_LH - text_line_height(22)) / 2, 22, 700, CORAL, 0, RW - 44 - 32, ALIGN_LEFT); }
+      if ((bf->out || isP2pSrc) && !f && !eaAct) gfx_opacity_pop(); }
     gfx_opacity_pop(); }
   gfx_offset_pop(); gfx_clip_pop();
   /* more above or below: the list's edges fade */
@@ -3532,11 +3723,11 @@ static void draw_tray(void) {
   /* the header: tabs (an episode's sources: its name above them), a title, or nothing */
   float hdH = 0, hdW = 0, tabW[40], tabsW = 0;
   static TMemo tabM[40], ttlM;
-  if (P.tray.ntabs) { for (int i = 0; i < P.tray.ntabs; i++) { tabW[i] = TAB_PAD + tm_width(&tabM[i], P.tray.tabs[i], TAB_FS, 700, 0); tabsW += tabW[i] + TAB_GAP; } hdW = tabsW; hdH = 28 + text_line_height(TAB_FS) + 22; if (ak == 5 || ak == 2) { hdH += L24 + 14; hdW = fmaxf(hdW, tm_width(&ttlM, P.tray.title, 24, 800, 0)); } }
+  if (P.tray.ntabs) { for (int i = 0; i < P.tray.ntabs; i++) { tabW[i] = TAB_PAD + tm_width(&tabM[i], P.tray.tabs[i], TAB_FS, 700, 0); tabsW += tabW[i] + TAB_GAP; } hdW = tabsW; hdH = 28 + text_line_height(TAB_FS) + 22; if (ak == 5 || ak == 2 || ak == 7) { hdH += L24 + 14; hdW = fmaxf(hdW, tm_width(&ttlM, P.tray.title, 24, 800, 0)); } }
   else if (P.tray.title[0]) { hdH = L30 + 18; hdW = tm_width(&ttlM, P.tray.title, 30, 800, 0); }
   float xs[MAXROW], ws[MAXROW], hs[MAXROW], rowH = 0, rowW = 0;
-  if (ak != 4 && ak != 2 && ak != 5) for (int i = 0; i < P.tray.n; i++) { ws[i] = item_w(&P.tray.row[i], ak); hs[i] = item_h(&P.tray.row[i]); xs[i] = rowW; rowW += ws[i] + (P.tray.row[i].k == 0 ? 0 : 18); /* notes have no margin */ if (hs[i] > rowH) rowH = hs[i]; }
-  int srcs = ak == 2 || ak == 5;
+  if (ak != 4 && ak != 2 && ak != 5 && ak != 7) for (int i = 0; i < P.tray.n; i++) { ws[i] = item_w(&P.tray.row[i], ak); hs[i] = item_h(&P.tray.row[i]); xs[i] = rowW; rowW += ws[i] + (P.tray.row[i].k == 0 ? 0 : 18); /* notes have no margin */ if (hs[i] > rowH) rowH = hs[i]; }
+  int srcs = ak == 2 || ak == 5 || ak == 7;
   if (ak == 4) { CP = P.tray.ncols && P.tray.ncols <= 2 ? 340 : 282; if (P.tray.ncols == 1 && P.tray.ntabs) CP = fmaxf(CP, tabsW - TAB_GAP + 16); CPW = CP - 50; } /* (one column under tabs: as wide as the tray the tabs make, its words never cut) */
   /* the subtitles' columns as tall as the tallest one's entries, COL_LH at most (more: that column scrolls) */
   float colLH = COL_LH; if (ak == 4) { float mx = 0; for (int c = 0; c < P.tray.ncols && c < 4; c++) { const TCol *cl = &P.tray.cols[c]; float h = 0; int n = cl->n < 300 ? cl->n : 300; for (int i = 0; i < n; i++) h += col_item_h(&cl->items[i]) + (cl->items[i].k == 0 ? 0 : 10); if (n && cl->items[n - 1].k != 0) h -= 10; if (c == 0 && studio_tab_on()) h += 14 + PV_H(CPW) + 52; /* (the picture and its key under it) */ if (h > mx) mx = h; } colLH = fminf(COL_LH, fmaxf(mx + 6, 72)); }
@@ -3551,7 +3742,7 @@ static void draw_tray(void) {
   gfx_rrect(x, y, W, H, 28, RGBA(18, 16, 28, 204)); gfx_rrect_v(x, y, W, H, 28, WHITE_A(20), WHITE_A(5)); gfx_ring(x, y, W, H, 28, 1, WHITE_A(31));
   gfx_offset_push(nudge_x(&P.nudge) * (P.mode == 2), nudge_y(&P.nudge) * (P.mode == 2));
   float ix = x + 1, cy = y + 1 + 22;
-  if (P.tray.ntabs) { if (ak == 5 || ak == 2) { text_draw(P.tray.title, ix + 30, cy, 24, 800, WHITE_A(209), 0, W - 62, ALIGN_LEFT); cy += L24 + 14; }
+  if (P.tray.ntabs) { if (ak == 5 || ak == 2 || ak == 7) { text_draw(P.tray.title, ix + 30, cy, 24, 800, WHITE_A(209), 0, W - 62, ALIGN_LEFT); cy += L24 + 14; }
     float vw = W - 2 - 60, xt[40], tx = 0; for (int i = 0; i < P.tray.ntabs; i++) { xt[i] = tx; tx += tabW[i] + TAB_GAP; }
     float want = 0; if (P.tray.tab < P.tray.ntabs) { want = xt[P.tray.tab] + tabW[P.tray.tab] / 2 - vw / 2; if (want > tabsW - TAB_GAP - vw) want = tabsW - TAB_GAP - vw; if (want < 0) want = 0; } mo_to(&P.tray.tabsX, want, .25f, C_EASE, 0); /* the chosen tab stays in view */
     float bh = 28 + text_line_height(TAB_FS); gfx_clip_push(ix + 30, cy - 4, vw, bh + 8);
@@ -3858,7 +4049,7 @@ void player_ptr(int type, float x, float y) {
     return; }
   if (P.mode == 2) {
     if (PG.tray && in_box(x, y, PG.x, PG.y, PG.w, PG.h)) { ptr_tray(x, y, down); return; }
-    if (down) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind, ob = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 ? "src" : ak == 3 ? "aud" : "subs"); close_tray();
+    if (down) { int ak = P.tray.kind < 0 ? -P.tray.kind : P.tray.kind, ob = btn_index(ak == 1 || ak == 5 ? "eps" : ak == 6 ? "chn" : ak == 2 || ak == 7 ? "src" : ak == 3 ? "aud" : "subs"); close_tray();
       if (onBtns) for (int i = 0; i < P.nbtn; i++) if (i != ob && x >= P.btns[i].x && x <= P.btns[i].x + P.btns[i].w) { P.row = 0; P.bIdx = i; act(P.btns[i].id); break; } }
     return; }
   if (P.prompt.k == 3 && MK.n && y >= MK.y + P.prY.v && y <= MK.y + P.prY.v + MK.h) for (int k = 0; k < 3; k++) if (fabsf(x - MK.cx[k]) <= MK.d / 2 + 4) { if (P.mode == 0) show_osd(1); P.mode = 3; MK.focus = 1; MK.sel = k; if (down) mk_pick(k); return; } /* (the marks, pointed at: focused; a click marks) */
@@ -3888,6 +4079,7 @@ int player_nerd_lines(char (*out)[120], int max) {
       char oc[8] = ""; if (o->channels >= 3) snprintf(oc, sizeof oc, " %d.1", o->channels - 1); else if (o->channels > 0) snprintf(oc, sizeof oc, " %d.0", o->channels);
       snprintf(out[n++], 120, "audio  %s%s \xe2\x86\x92 %s", nm, oc, P.dts.outDesc[0] ? P.dts.outDesc : "AC3"); }
     else snprintf(out[n++], 120, "audio  %s%s", c && c->codec[0] ? c->codec : "not reported yet", ch); }
+  if (n < max && extaud_is_active()) { char ln[120]; if (extaud_nerd_line(ln, sizeof ln)) snprintf(out[n++], 120, "%s", ln); }
   if (n < max) snprintf(out[n++], 120, "buffer  %.0f s ahead  ·  %s", buf > 0 ? buf : 0, P.isP2p ? "torrent" : P.isHls ? "HLS" : "direct");
   if (n < max && P.isP2p) { char pl[96]; if (p2p_peer_line(pl, sizeof pl)) snprintf(out[n++], 120, "p2p  %s", pl); }
   if (n < max) { double am = asssubs_render_ms(); if (asssubs_on()) snprintf(out[n++], 120, "subtitles  styled, %.0f ms a render", am); else if (P.curSub[0]) snprintf(out[n++], 120, "subtitles  plain"); }
@@ -4031,10 +4223,10 @@ static void dly_draw(void) {
     else if (i == 2) icon_draw(paused() ? "p_play" : "p_pause", bx[i] + B / 2 - 17, cy - 17, 34, c);
     else text_draw(dn, bx[i] + bw[i] / 2, cy - text_line_height(26) / 2.0f, 26, 700, c, 0, 0, ALIGN_CENTER); }
   /* the delay: large, a small lift when it changes; under it what it means */
-  { char v[32]; if (P.subDelay == 0) snprintf(v, sizeof v, "0.00 s"); else snprintf(v, sizeof v, "%s%.2f s", P.subDelay > 0 ? "+" : "\xe2\x88\x92", fabs(P.subDelay));
+  { double dv = ea_dly ? extaud_manual_offset() : P.subDelay; char v[32]; if (dv == 0) snprintf(v, sizeof v, "0.00 s"); else snprintf(v, sizeof v, "%s%.2f s", dv > 0 ? "+" : "\xe2\x88\x92", fabs(dv));
     float e = (float)((now_() - P.dlyAt) / 0.22); e = e < 0 ? 0 : e > 1 ? 1 : e; float lift = 6 * (1 - ease_apply(EASE_OUT, e));
     text_draw(v, vx + VW / 2, cy - 30 - lift, 40, 800, WHITE_A(255), -0.4f, 0, ALIGN_CENTER);
-    const char *m = P.subDelay > 0 ? T("Subtitles later") : P.subDelay < 0 ? T("Subtitles earlier") : T("Subtitle delay");
+    const char *m = ea_dly ? (dv > 0 ? T("External audio later") : dv < 0 ? T("External audio earlier") : T("Audio offset")) : (dv > 0 ? T("Subtitles later") : dv < 0 ? T("Subtitles earlier") : T("Subtitle delay"));
     text_draw(m, vx + VW / 2, cy + 18, 20, 600, WHITE_A(160), 0.3f, VW, ALIGN_CENTER); }
   gfx_offset_pop(); gfx_opacity_pop();
 }

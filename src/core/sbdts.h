@@ -81,4 +81,42 @@ typedef struct {
   void  (*flush)(void *dec);       /* forget every earlier packet (a seek, or a chain decoded again from its start) */
   void  (*close)(void *dec);
 } sbd_sub_api;
+
+/* Cross-source external audio, optional: only a library built with its audio decoders has it (looked up as
+   "sbd_extaud_get" after loading). Opens a Matroska, MP4, or audio-only file through the app's range reader with
+   AVDISCARD_ALL on video/subtitle streams (no video decoding, chunk-level video skipping for MP4/MOV and SimpleBlock
+   skipping for Matroska), decodes and resamples one selected audio track to 48 kHz stereo signed 16-bit PCM. */
+#define SBD_EXTAUD_VERSION 1
+#define SBD_EXTAUD_MAX_TRACKS 16
+#define SBD_EXTAUD_MAX_CHAPS  64
+typedef struct SbdExtAud SbdExtAud;
+typedef struct {
+  int ord;                         /* 0-based index among audio tracks */
+  int channels, sampleRate, def;
+  char lang[16], codec[16], title[64];
+} sbd_extaud_track;
+typedef struct {
+  double start;
+  char name[64];
+} sbd_extaud_chap;
+typedef struct {
+  double dur, startTime, videoFps;
+  int ntracks, selOrd, nchaps;
+  int isMkv, isAudioOnly, videoSkipOn; /* videoSkipOn: 1 when container allows skipping video bytes over HTTP */
+  sbd_extaud_track tracks[SBD_EXTAUD_MAX_TRACKS];
+  sbd_extaud_chap chaps[SBD_EXTAUD_MAX_CHAPS];
+} sbd_extaud_info;
+typedef struct {
+  int         (*api)(void);
+  /* audioOrd: 0-based index among audio tracks (-1 = default / first playable).
+     stop (may be NULL) interrupts opening immediately. Returns NULL with reason in err. */
+  SbdExtAud  *(*open)(sbd_read rd, void *ud, long long size, int audioOrd, volatile int *stop, char *err, int errn);
+  const sbd_extaud_info *(*info)(SbdExtAud *a);
+  int         (*select_track)(SbdExtAud *a, int audioOrd, char *err, int errn);
+  int         (*seek)(SbdExtAud *a, double sec);
+  /* Decodes up to maxFrames stereo s16 frames (48 kHz) into dst. Writes PTS (s) of first frame to *outPts.
+     Returns frames > 0, 0 on EOF, -1 on error, -2 if *stop became non-zero. */
+  int         (*read_pcm)(SbdExtAud *a, short *dst, int maxFrames, double *outPts, volatile int *stop);
+  void        (*close)(SbdExtAud *a);
+} sbd_extaud_api;
 #endif

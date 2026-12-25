@@ -617,3 +617,682 @@ static int sub_decode(void *h, const unsigned char *data, int len, sbd_sub_frame
 static const sbd_sub_api SUB_ = { sub_api, sub_open, sub_decode, sub_free_frame, sub_flush, sub_close };
 API const sbd_sub_api *sbd_sub_get(void) { return &SUB_; }
 #endif
+
+#ifdef SBD_EXTAUD
+/* ---- Cross-source external audio: audio-only demux + decode + resample to 48 kHz stereo s16 ----
+   - Sets AVDISCARD_ALL on all video, subtitle, and unselected audio streams.
+   - MP4/MOV: FFmpeg's mov demuxer seeks directly over video chunks via stco/co64 (0% video fetched).
+   - Matroska/WebM: lightweight EBML Cluster/SimpleBlock walker skips non-audio blocks directly by advancing the
+     range-reader offset (no multi-megabyte video keyframes downloaded), with safe fallback to av_read_frame when
+     compressed ContentEncodings or non-standard elements are encountered.
+   - Audio-only files: streamed sequentially. */
+#define EA_OUT_RATE 48000
+#define EA_OUT_CH   2
+#define EA_IOBUF    (32 << 10)
+#define EA_PKT_MAX  (4 << 20)
+
+typedef struct {
+  sbd_read rd; void *ud; long long size, pos; volatile int *stop;
+  AVFormatContext *ic; AVIOContext *io;
+  int aStreams[SBD_EXTAUD_MAX_TRACKS]; int naStreams;
+  int curIdx; /* index into ic->streams */
+  int curOrd; /* 0-based index into aStreams */
+  AVCodecContext *dec; SwrContext *swr; AVAudioFifo *fifo;
+  AVFrame *fr, *cv; AVPacket *pk;
+  AVRational atb;
+  int64_t nextPts; /* sample-accurate output PTS at EA_OUT_RATE */
+  int havePts, eof;
+  int swrChecked;
+  sbd_extaud_info info;
+  /* Matroska SimpleBlock audio-only skip state */
+  int mkvMode;       /* 1 when walking Clusters directly to skip video blocks */
+  int mkvTrackNum;   /* Matroska TrackNumber of selected audio track */
+  double mkvTscale;  /* seconds per Cluster/Block timestamp tick */
+  double mkvClTs;    /* current Cluster timestamp (ticks) */
+  long long mkvCur;  /* current file byte offset in Cluster walk */
+  long long mkvEnd;  /* end of file / segment */
+  long long mkvClEnd;/* end of current Cluster (0 = unknown size) */
+  long long mkvFirstCl; /* byte offset of first Cluster */
+  uint8_t *mkvBuf; int mkvBufLen, mkvBufPos; long long mkvBufAt;
+  int mkvNeedSync;   /* 1 after seek before Cluster header found */
+  /* simple pending packet queue for laced Matroska blocks */
+  uint8_t *laceBuf; int laceOff[256], laceLen[256], laceN, laceCur; double laceBasePts;
+  double lastSeekSec;
+  int mkvFallbackTried;
+  int mkvDecodedAny;
+} EaCtx;
+
+static int ea_io_read(void *o, uint8_t *buf, int n) {
+  EaCtx *e = o;
+  if (e->stop && *e->stop) return AVERROR_EXIT;
+  int r = e->rd(e->ud, e->pos, buf, n);
+  if (r > 0) { e->pos += r; return r; }
+  return r == 0 ? AVERROR_EOF : (e->stop && *e->stop) ? AVERROR_EXIT : AVERROR(EIO);
+}
+static int64_t ea_io_seek(void *o, int64_t off, int whence) {
+  EaCtx *e = o; whence &= ~AVSEEK_FORCE;
+  if (whence == AVSEEK_SIZE) return e->size > 0 ? e->size : AVERROR(ENOSYS);
+  int64_t p = whence == SEEK_SET ? off : whence == SEEK_CUR ? e->pos + off : whence == SEEK_END && e->size > 0 ? e->size + off : -1;
+  if (p < 0) return AVERROR(EINVAL);
+  e->pos = p; return p;
+}
+static int ea_interrupted(void *o) { EaCtx *e = o; return e->stop && *e->stop; }
+
+/* ---- Buffered byte reader for Matroska Cluster walking (advancing over video skips HTTP bytes) ---- */
+static int ea_mbuf_fill(EaCtx *e, long long at, int minNeed) {
+  if (e->stop && *e->stop) return -2;
+  if (e->size > 0 && at >= e->size) return 0;
+  /* Reuse buffer if requested offset is already inside it. */
+  if (e->mkvBufLen > 0 && at >= e->mkvBufAt && at < e->mkvBufAt + e->mkvBufLen) {
+    e->mkvBufPos = (int)(at - e->mkvBufAt);
+    e->mkvCur = at;
+    if (e->mkvBufLen - e->mkvBufPos >= minNeed) return 1;
+    /* Shift unread tail to front and top up. */
+    int rem = e->mkvBufLen - e->mkvBufPos;
+    memmove(e->mkvBuf, e->mkvBuf + e->mkvBufPos, (size_t)rem);
+    e->mkvBufAt = at;
+    e->mkvBufPos = 0;
+    e->mkvBufLen = rem;
+  } else {
+    e->mkvBufAt = at;
+    e->mkvBufPos = 0;
+    e->mkvBufLen = 0;
+    e->mkvCur = at;
+  }
+  enum { MB_CAP = 64 << 10 };
+  while (e->mkvBufLen < minNeed && e->mkvBufLen < MB_CAP) {
+    if (e->stop && *e->stop) return -2;
+    long long pos = e->mkvBufAt + e->mkvBufLen;
+    if (e->size > 0 && pos >= e->size) break;
+    int ask = MB_CAP - e->mkvBufLen;
+    int r = e->rd(e->ud, pos, e->mkvBuf + e->mkvBufLen, ask);
+    if (r < 0) return (e->stop && *e->stop) ? -2 : -1;
+    if (r == 0) break;
+    e->mkvBufLen += r;
+  }
+  return e->mkvBufLen >= minNeed ? 1 : (e->mkvBufLen == 0 ? 0 : -1);
+}
+
+static int ea_mbuf_read(EaCtx *e, uint8_t *dst, int n) {
+  int got = 0;
+  while (got < n) {
+    int av = e->mkvBufLen - e->mkvBufPos;
+    if (av <= 0) {
+      int fr = ea_mbuf_fill(e, e->mkvCur, 1);
+      if (fr <= 0) return got > 0 ? got : fr;
+      av = e->mkvBufLen - e->mkvBufPos;
+    }
+    int k = n - got < av ? n - got : av;
+    memcpy(dst + got, e->mkvBuf + e->mkvBufPos, (size_t)k);
+    e->mkvBufPos += k; e->mkvCur += k; got += k;
+  }
+  return got;
+}
+
+static void ea_mbuf_skip(EaCtx *e, long long n) {
+  if (n <= 0) return;
+  long long target = e->mkvCur + n;
+  e->mkvCur = target;
+  if (target >= e->mkvBufAt && target <= e->mkvBufAt + e->mkvBufLen) {
+    e->mkvBufPos = (int)(target - e->mkvBufAt);
+  } else {
+    /* Jumps outside the 64 KiB buffer -> next read starts straight at target, skipping video bytes completely. */
+    e->mkvBufPos = 0;
+    e->mkvBufLen = 0;
+    e->mkvBufAt = target;
+  }
+}
+
+static int ea_ebml_id(EaCtx *e, unsigned *out) {
+  uint8_t b0; int r = ea_mbuf_read(e, &b0, 1); if (r <= 0) return r;
+  int len = (b0 & 0x80) ? 1 : (b0 & 0x40) ? 2 : (b0 & 0x20) ? 3 : (b0 & 0x10) ? 4 : 0;
+  if (!len) return -1;
+  unsigned v = b0;
+  for (int i = 1; i < len; i++) {
+    uint8_t bi; r = ea_mbuf_read(e, &bi, 1); if (r <= 0) return r <= 0 ? r : -1;
+    v = (v << 8) | bi;
+  }
+  *out = v; return len;
+}
+
+static int ea_ebml_vint(EaCtx *e, long long *out, int isSize) {
+  uint8_t b0; int r = ea_mbuf_read(e, &b0, 1); if (r <= 0) return r;
+  int len = 1; unsigned mask = 0x80;
+  while (len <= 8 && !(b0 & mask)) { len++; mask >>= 1; }
+  if (len > 8) return -1;
+  long long v = b0 & (mask - 1);
+  int allOnes = (v == (long long)(mask - 1));
+  for (int i = 1; i < len; i++) {
+    uint8_t bi; r = ea_mbuf_read(e, &bi, 1); if (r <= 0) return r <= 0 ? r : -1;
+    v = (v << 8) | bi;
+    if (bi != 0xFF) allOnes = 0;
+  }
+  *out = (isSize && allOnes) ? -1 : v;
+  return len;
+}
+
+static int ea_mkv_valid_cluster(const uint8_t *p, int av) {
+  /* Verify Cluster ID (1F 43 B6 75) + plausible VINT size + optional CRC-32 + Timestamp (0xE7). */
+  if (av < 8) return 0;
+  if (p[0] != 0x1F || p[1] != 0x43 || p[2] != 0xB6 || p[3] != 0x75) return 0;
+  int o = 4, l = 1; unsigned mask = 0x80;
+  while (l <= 8 && !(p[o] & mask)) { l++; mask >>= 1; }
+  if (l > 8 || o + l >= av) return 0;
+  o += l;
+  if (o + 6 <= av && p[o] == 0xBF && p[o + 1] == 0x84) o += 6; /* optional CRC-32 */
+  if (o + 2 > av) return 0;
+  return p[o] == 0xE7 || p[o] == 0xA0 || p[o] == 0xA3 || p[o] == 0xA7;
+}
+
+static int ea_mkv_find_cluster(EaCtx *e, long long from) {
+  long long pos = from < 0 ? 0 : from;
+  int scanned = 0;
+  while (scanned < (4 << 20)) {
+    if (e->stop && *e->stop) return -2;
+    int fr = ea_mbuf_fill(e, pos, 16);
+    if (fr <= 0) return fr;
+    int av = e->mkvBufLen - e->mkvBufPos;
+    const uint8_t *p = e->mkvBuf + e->mkvBufPos;
+    for (int i = 0; i + 8 <= av; i++) {
+      if (p[i] == 0x1F && p[i + 1] == 0x43 && p[i + 2] == 0xB6 && p[i + 3] == 0x75 &&
+          ea_mkv_valid_cluster(p + i, av - i)) {
+        ea_mbuf_skip(e, i);
+        e->mkvNeedSync = 0;
+        e->mkvClEnd = 0;
+        return 1;
+      }
+    }
+    int step = av - 15; if (step < 1) step = 1;
+    pos += step; scanned += step;
+  }
+  return -1;
+}
+
+/* Parses Xiph / Fixed / EBML lacing inside a Matroska block payload into e->laceBuf/laceOff/laceLen. */
+static int ea_mkv_parse_lace(EaCtx *e, const uint8_t *p, int len, int laceType, double basePts) {
+  e->laceN = 0; e->laceCur = 0; e->laceBasePts = basePts;
+  if (len <= 0) return 0;
+  if (laceType == 0) {
+    uint8_t *nb = av_realloc(e->laceBuf, (size_t)len + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!nb) return -1;
+    e->laceBuf = nb; memcpy(e->laceBuf, p, (size_t)len); memset(e->laceBuf + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    e->laceOff[0] = 0; e->laceLen[0] = len; e->laceN = 1;
+    return 1;
+  }
+  int nf = (int)p[0] + 1;
+  if (nf <= 0 || nf > 255) return 0;
+  int o = 1;
+  int sizes[256]; memset(sizes, 0, sizeof sizes);
+  if (laceType == 1) { /* Xiph */
+    int sum = 0;
+    for (int i = 0; i < nf - 1; i++) {
+      int sz = 0;
+      while (o < len) { int v = p[o++]; sz += v; if (v < 255) break; }
+      sizes[i] = sz; sum += sz;
+    }
+    sizes[nf - 1] = len - o - sum;
+  } else if (laceType == 2) { /* Fixed-size */
+    int rem = len - o;
+    if (rem <= 0 || rem % nf != 0) return 0;
+    int fs = rem / nf;
+    for (int i = 0; i < nf; i++) sizes[i] = fs;
+  } else if (laceType == 3) { /* EBML */
+    int sum = 0; long long prev = 0;
+    for (int i = 0; i < nf - 1; i++) {
+      if (o >= len) return 0;
+      uint8_t b0 = p[o++]; int l = 1; unsigned mask = 0x80;
+      while (l <= 8 && !(b0 & mask)) { l++; mask >>= 1; }
+      if (l > 8 || o + l - 1 > len) return 0;
+      long long v = b0 & (mask - 1);
+      for (int k = 1; k < l; k++) v = (v << 8) | p[o++];
+      if (i == 0) prev = v;
+      else {
+        long long bias = (1LL << (7 * l - 1)) - 1;
+        prev += v - bias;
+      }
+      if (prev < 0 || prev > len) return 0;
+      sizes[i] = (int)prev; sum += (int)prev;
+    }
+    sizes[nf - 1] = len - o - sum;
+  } else {
+    return 0;
+  }
+  if (sizes[nf - 1] < 0) return 0;
+  int dataLen = len - o;
+  uint8_t *nb = av_realloc(e->laceBuf, (size_t)dataLen + AV_INPUT_BUFFER_PADDING_SIZE);
+  if (!nb) return -1;
+  e->laceBuf = nb; memcpy(e->laceBuf, p + o, (size_t)dataLen); memset(e->laceBuf + dataLen, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+  int cur = 0;
+  for (int i = 0; i < nf; i++) {
+    if (cur + sizes[i] > dataLen) break;
+    e->laceOff[i] = cur;
+    e->laceLen[i] = sizes[i];
+    cur += sizes[i];
+    e->laceN++;
+  }
+  return e->laceN > 0 ? 1 : 0;
+}
+
+static int ea_mkv_next_audio_pkt(EaCtx *e, AVPacket *pk) {
+  if (e->laceCur < e->laceN) {
+    int i = e->laceCur++;
+    av_packet_unref(pk);
+    if (av_new_packet(pk, e->laceLen[i]) < 0) return -1;
+    memcpy(pk->data, e->laceBuf + e->laceOff[i], (size_t)e->laceLen[i]);
+    /* Only the first laced frame carries the exact block PTS; subsequent frames advance via decoder. */
+    pk->pts = (i == 0) ? (int64_t)llround(e->laceBasePts / av_q2d(e->atb)) : AV_NOPTS_VALUE;
+    pk->dts = pk->pts;
+    return 1;
+  }
+  if (e->mkvNeedSync) {
+    int sr = ea_mkv_find_cluster(e, e->mkvCur);
+    if (sr <= 0) return sr;
+  }
+  while (!(e->stop && *e->stop)) {
+    if (e->size > 0 && e->mkvCur >= e->size) return 0;
+    unsigned id = 0; int il = ea_ebml_id(e, &id);
+    if (il <= 0) return il;
+    long long sz = 0; int sl = ea_ebml_vint(e, &sz, 1);
+    if (sl <= 0) return sl;
+    if (id == 0x1F43B675) { /* Cluster */
+      e->mkvClEnd = (sz >= 0) ? e->mkvCur + sz : 0;
+      continue;
+    }
+    if (id == 0x1C53BB6B || id == 0x1043A770 || id == 0x1941A469 || id == 0x1254C367) {
+      /* Cues / Chapters / Attachments / Tags at end of Segment -> done with audio data */
+      if (id == 0x1C53BB6B) return 0;
+      if (sz > 0) ea_mbuf_skip(e, sz);
+      continue;
+    }
+    if (id == 0xE7 && sz > 0 && sz <= 8) { /* Cluster Timestamp */
+      uint8_t tb[8]; if (ea_mbuf_read(e, tb, (int)sz) != (int)sz) return -1;
+      unsigned long long v = 0; for (int i = 0; i < sz; i++) v = (v << 8) | tb[i];
+      e->mkvClTs = (double)v;
+      continue;
+    }
+    if (id == 0xA0 && sz >= 0) { /* BlockGroup: inspect children (we only care about 0xA1 Block) */
+      long long bgEnd = e->mkvCur + sz;
+      while (e->mkvCur < bgEnd && !(e->stop && *e->stop)) {
+        unsigned cid = 0; int cil = ea_ebml_id(e, &cid); if (cil <= 0) return cil;
+        long long csz = 0; int csl = ea_ebml_vint(e, &csz, 1); if (csl <= 0) return csl;
+        if (cid == 0xA1 && csz > 4 && csz < EA_PKT_MAX) {
+          long long blkStart = e->mkvCur, blkEnd = blkStart + csz;
+          long long tnum = 0; int tl = ea_ebml_vint(e, &tnum, 0); if (tl <= 0) return tl;
+          if ((int)tnum != e->mkvTrackNum) {
+            ea_mbuf_skip(e, blkEnd - e->mkvCur);
+            continue;
+          }
+          uint8_t hdr[3]; if (ea_mbuf_read(e, hdr, 3) != 3) return -1;
+          int relTs = (int16_t)((hdr[0] << 8) | hdr[1]);
+          int lace = (hdr[2] >> 1) & 3;
+          int payLen = (int)(blkEnd - e->mkvCur);
+          if (payLen <= 0 || payLen > EA_PKT_MAX) { ea_mbuf_skip(e, blkEnd - e->mkvCur); continue; }
+          uint8_t *tmp = av_malloc((size_t)payLen);
+          if (!tmp) return -1;
+          int got = ea_mbuf_read(e, tmp, payLen);
+          if (got != payLen) { av_free(tmp); return -1; }
+          double ptsSec = (e->mkvClTs + (double)relTs) * e->mkvTscale;
+          int ok = ea_mkv_parse_lace(e, tmp, payLen, lace, ptsSec);
+          av_free(tmp);
+          if (ok > 0) {
+            ea_mbuf_skip(e, bgEnd - e->mkvCur);
+            return ea_mkv_next_audio_pkt(e, pk);
+          }
+        } else if (csz > 0) {
+          ea_mbuf_skip(e, csz);
+        }
+      }
+      continue;
+    }
+    if (id == 0xA3 && sz > 4 && sz < EA_PKT_MAX) { /* SimpleBlock */
+      long long blkStart = e->mkvCur, blkEnd = blkStart + sz;
+      long long tnum = 0; int tl = ea_ebml_vint(e, &tnum, 0); if (tl <= 0) return tl;
+      if ((int)tnum != e->mkvTrackNum) {
+        /* Video or other track -> skip payload directly over HTTP! */
+        ea_mbuf_skip(e, blkEnd - e->mkvCur);
+        continue;
+      }
+      uint8_t hdr[3]; if (ea_mbuf_read(e, hdr, 3) != 3) return -1;
+      int relTs = (int16_t)((hdr[0] << 8) | hdr[1]);
+      int lace = (hdr[2] >> 1) & 3;
+      int payLen = (int)(blkEnd - e->mkvCur);
+      if (payLen <= 0 || payLen > EA_PKT_MAX) { ea_mbuf_skip(e, blkEnd - e->mkvCur); continue; }
+      uint8_t *tmp = av_malloc((size_t)payLen);
+      if (!tmp) return -1;
+      int got = ea_mbuf_read(e, tmp, payLen);
+      if (got != payLen) { av_free(tmp); return -1; }
+      double ptsSec = (e->mkvClTs + (double)relTs) * e->mkvTscale;
+      int ok = ea_mkv_parse_lace(e, tmp, payLen, lace, ptsSec);
+      av_free(tmp);
+      if (ok > 0) return ea_mkv_next_audio_pkt(e, pk);
+      continue;
+    }
+    /* Unknown / skipped element (e.g. CRC-32, Void, BlockDuration, etc.). */
+    if (sz > 0) ea_mbuf_skip(e, sz);
+    else if (sz < 0) return -1;
+  }
+  return -2;
+}
+
+static int ea_open_decoder(EaCtx *e, int ord, char *err, int errn) {
+  if (ord < 0 || ord >= e->naStreams) { snprintf(err, errn, "no such audio track"); return -1; }
+  int si = e->aStreams[ord];
+  AVStream *st = e->ic->streams[si];
+  const AVCodec *cd = avcodec_find_decoder(st->codecpar->codec_id);
+  if (!cd) { snprintf(err, errn, "unsupported audio codec (%s)", avcodec_get_name(st->codecpar->codec_id)); return -1; }
+  AVCodecContext *dec = avcodec_alloc_context3(cd);
+  if (!dec) { snprintf(err, errn, "out of memory"); return -1; }
+  if (avcodec_parameters_to_context(dec, st->codecpar) < 0) { avcodec_free_context(&dec); snprintf(err, errn, "bad audio params"); return -1; }
+  dec->pkt_timebase = st->time_base;
+  AVDictionary *opt = NULL;
+  if (st->codecpar->codec_id == AV_CODEC_ID_DTS) av_dict_set(&opt, "core_only", "1", 0);
+  int r = avcodec_open2(dec, cd, &opt);
+  av_dict_free(&opt);
+  if (r < 0) { avcodec_free_context(&dec); say(err, errn, "audio decoder", r); return -1; }
+
+  for (unsigned i = 0; i < e->ic->nb_streams; i++) e->ic->streams[i]->discard = AVDISCARD_ALL;
+  st->discard = AVDISCARD_DEFAULT;
+
+  avcodec_free_context(&e->dec);
+  swr_free(&e->swr);
+  e->dec = dec;
+  e->curIdx = si;
+  e->curOrd = ord;
+  e->atb = st->time_base;
+  e->swrChecked = 0;
+  e->havePts = 0;
+  e->eof = 0;
+  e->laceN = e->laceCur = 0;
+  if (e->fifo) av_audio_fifo_reset(e->fifo);
+  e->info.selOrd = ord;
+  e->mkvTrackNum = (int)st->id;
+  return 0;
+}
+
+static void ea_close(SbdExtAud *h) {
+  EaCtx *e = (EaCtx *)h;
+  if (!e) return;
+  avcodec_free_context(&e->dec);
+  swr_free(&e->swr);
+  if (e->fifo) av_audio_fifo_free(e->fifo);
+  av_frame_free(&e->fr);
+  av_frame_free(&e->cv);
+  av_packet_free(&e->pk);
+  av_freep(&e->mkvBuf);
+  av_freep(&e->laceBuf);
+  if (e->ic) avformat_close_input(&e->ic);
+  if (e->io) { av_freep(&e->io->buffer); avio_context_free(&e->io); }
+  free(e);
+}
+
+static SbdExtAud *ea_open(sbd_read rd, void *ud, long long size, int audioOrd, volatile int *stop, char *err, int errn) {
+  EaCtx *e = calloc(1, sizeof *e);
+  if (!e) { snprintf(err, errn, "out of memory"); return NULL; }
+  e->rd = rd; e->ud = ud; e->size = size; e->stop = stop; e->curIdx = -1; e->curOrd = -1;
+  av_log_set_level(getenv("SB_DTS_AVLOG") ? AV_LOG_WARNING : AV_LOG_FATAL);
+
+  unsigned char *b = av_malloc(EA_IOBUF);
+  e->io = b ? avio_alloc_context(b, EA_IOBUF, 0, e, ea_io_read, NULL, ea_io_seek) : NULL;
+  e->ic = avformat_alloc_context();
+  if (!e->io || !e->ic) { av_free(b); snprintf(err, errn, "out of memory"); goto fail; }
+  e->ic->pb = e->io;
+  e->ic->flags |= AVFMT_FLAG_CUSTOM_IO;
+  e->ic->interrupt_callback.callback = ea_interrupted;
+  e->ic->interrupt_callback.opaque = e;
+
+  int r = avformat_open_input(&e->ic, NULL, NULL, NULL);
+  if (r < 0) { say(err, errn, "can't open external source", r); goto fail; }
+
+  int hasVideo = 0, pickOrd = -1, defOrd = -1;
+  for (unsigned i = 0; i < e->ic->nb_streams; i++) {
+    AVStream *st = e->ic->streams[i];
+    AVCodecParameters *p = st->codecpar;
+    if (p->codec_type == AVMEDIA_TYPE_VIDEO && !hasVideo) {
+      hasVideo = 1;
+      AVRational fr = p->width > 0 ? (st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate) : (AVRational){0, 1};
+      if (fr.num > 0 && fr.den > 0) e->info.videoFps = av_q2d(fr);
+    }
+    if (p->codec_type == AVMEDIA_TYPE_AUDIO && e->naStreams < SBD_EXTAUD_MAX_TRACKS) {
+      int ord = e->naStreams;
+      e->aStreams[ord] = (int)i;
+      sbd_extaud_track *t = &e->info.tracks[ord];
+      t->ord = ord;
+      t->channels = p->ch_layout.nb_channels;
+      t->sampleRate = p->sample_rate;
+      t->def = !!(st->disposition & AV_DISPOSITION_DEFAULT);
+      snprintf(t->codec, sizeof t->codec, "%s", avcodec_get_name(p->codec_id));
+      const AVDictionaryEntry *lg = av_dict_get(st->metadata, "language", NULL, 0);
+      if (lg) snprintf(t->lang, sizeof t->lang, "%s", lg->value);
+      const AVDictionaryEntry *tt = av_dict_get(st->metadata, "title", NULL, 0);
+      if (tt) snprintf(t->title, sizeof t->title, "%s", tt->value);
+      if (defOrd < 0 && t->def && avcodec_find_decoder(p->codec_id)) defOrd = ord;
+      if (pickOrd < 0 && avcodec_find_decoder(p->codec_id)) pickOrd = ord;
+      e->naStreams++;
+    }
+  }
+  e->info.ntracks = e->naStreams;
+  if (e->naStreams == 0) { snprintf(err, errn, "no audio track in source"); goto fail; }
+  if (e->ic->duration > 0) e->info.dur = e->ic->duration / (double)AV_TIME_BASE;
+  if (e->ic->start_time != AV_NOPTS_VALUE) e->info.startTime = e->ic->start_time / (double)AV_TIME_BASE;
+  e->info.isAudioOnly = !hasVideo;
+
+  const char *fmtName = e->ic->iformat && e->ic->iformat->name ? e->ic->iformat->name : "";
+  int isMkv = strstr(fmtName, "matroska") != NULL || strstr(fmtName, "webm") != NULL;
+  int isMov = strstr(fmtName, "mov") != NULL || strstr(fmtName, "mp4") != NULL;
+  e->info.isMkv = isMkv;
+  e->info.videoSkipOn = (!hasVideo || isMov || isMkv) ? 1 : 0;
+
+  /* Copy container chapters (up to SBD_EXTAUD_MAX_CHAPS). */
+  e->info.nchaps = 0;
+  for (unsigned i = 0; i < e->ic->nb_chapters && e->info.nchaps < SBD_EXTAUD_MAX_CHAPS; i++) {
+    AVChapter *ch = e->ic->chapters[i];
+    if (!ch) continue;
+    sbd_extaud_chap *oc = &e->info.chaps[e->info.nchaps++];
+    oc->start = ch->start * av_q2d(ch->time_base);
+    const AVDictionaryEntry *ct = av_dict_get(ch->metadata, "title", NULL, 0);
+    if (ct) snprintf(oc->name, sizeof oc->name, "%s", ct->value);
+  }
+
+  /* Select requested track, else default playable, else first playable. */
+  int chosen = (audioOrd >= 0 && audioOrd < e->naStreams) ? audioOrd : (defOrd >= 0 ? defOrd : pickOrd);
+  if (chosen < 0) chosen = 0;
+
+  e->fifo = av_audio_fifo_alloc(AV_SAMPLE_FMT_S16, EA_OUT_CH, EA_OUT_RATE * 2);
+  e->fr = av_frame_alloc();
+  e->cv = av_frame_alloc();
+  e->pk = av_packet_alloc();
+  if (!e->fifo || !e->fr || !e->cv || !e->pk) { snprintf(err, errn, "out of memory"); goto fail; }
+
+  if (ea_open_decoder(e, chosen, err, errn) < 0) goto fail;
+
+  /* Activate Matroska SimpleBlock skipping if safe (video present, unencrypted, trackNum > 0). */
+  if (isMkv && hasVideo && e->mkvTrackNum > 0) {
+    e->mkvBuf = av_malloc(64 << 10);
+    if (e->mkvBuf) {
+      e->mkvTscale = av_q2d(e->atb); /* Matroska demuxer sets stream time_base to TimestampScale (default 1/1000). */
+      if (e->mkvTscale <= 0 || e->mkvTscale > 1.0) e->mkvTscale = 0.001;
+      long long told = avio_tell(e->io);
+      e->mkvFirstCl = told > 0 ? told : 0;
+      e->mkvCur = e->mkvFirstCl;
+      e->mkvNeedSync = 1;
+      e->mkvMode = 1;
+    }
+  }
+  return (SbdExtAud *)e;
+
+fail:
+  ea_close((SbdExtAud *)e);
+  return NULL;
+}
+
+static const sbd_extaud_info *ea_info(SbdExtAud *h) { EaCtx *e = (EaCtx *)h; return e ? &e->info : NULL; }
+
+static int ea_select_track(SbdExtAud *h, int audioOrd, char *err, int errn) {
+  EaCtx *e = (EaCtx *)h;
+  if (!e) return -1;
+  return ea_open_decoder(e, audioOrd, err, errn);
+}
+
+static int ea_seek(SbdExtAud *h, double sec) {
+  EaCtx *e = (EaCtx *)h;
+  if (!e || !e->ic || !e->dec) return -1;
+  if (sec < 0) sec = 0;
+  avcodec_flush_buffers(e->dec);
+  av_audio_fifo_reset(e->fifo);
+  e->havePts = 0; e->eof = 0; e->laceN = e->laceCur = 0;
+  if (e->swr) swr_init(e->swr);
+
+  e->lastSeekSec = sec;
+  e->mkvDecodedAny = 0;
+
+  if (e->mkvMode) {
+    AVStream *st = e->ic->streams[e->curIdx];
+    int64_t ts = (int64_t)llround(sec / av_q2d(st->time_base));
+    if (av_seek_frame(e->ic, e->curIdx, ts, AVSEEK_FLAG_BACKWARD) >= 0) {
+      long long told = avio_tell(e->io);
+      e->mkvCur = told >= 0 ? told : (e->pos > 0 ? e->pos : 0);
+      e->mkvBufLen = e->mkvBufPos = 0;
+      e->mkvNeedSync = 1;
+      return 0;
+    }
+    /* Approximate byte seek fallback when no Cues exist. */
+    if (e->info.dur > 1.0 && e->size > 0) {
+      long long guess = (long long)(sec / e->info.dur * (double)e->size);
+      if (guess < 0) guess = 0;
+      if (guess > e->size - (64 << 10)) guess = e->size - (64 << 10);
+      e->mkvCur = guess;
+      e->mkvBufLen = e->mkvBufPos = 0;
+      e->mkvNeedSync = 1;
+      return 0;
+    }
+    return -1;
+  }
+
+  AVStream *st = e->ic->streams[e->curIdx];
+  int64_t ts = (int64_t)llround(sec / av_q2d(st->time_base));
+  return av_seek_frame(e->ic, e->curIdx, ts, AVSEEK_FLAG_BACKWARD) < 0 ? -1 : 0;
+}
+
+static int ea_push_frame(EaCtx *e, AVFrame *fr) {
+  if (!e->havePts) {
+    int64_t ts = fr->best_effort_timestamp != AV_NOPTS_VALUE ? fr->best_effort_timestamp : fr->pts;
+    if (ts != AV_NOPTS_VALUE) {
+      double sec = ts * av_q2d(e->atb);
+      e->nextPts = (int64_t)llround(sec * EA_OUT_RATE);
+      e->havePts = 1;
+    }
+  }
+  AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
+  if (!e->swrChecked) {
+    e->swrChecked = 1;
+    if (fr->format != AV_SAMPLE_FMT_S16 || fr->sample_rate != EA_OUT_RATE || av_channel_layout_compare(&fr->ch_layout, &stereo)) {
+      if (swr_alloc_set_opts2(&e->swr, &stereo, AV_SAMPLE_FMT_S16, EA_OUT_RATE, &fr->ch_layout, fr->format, fr->sample_rate, 0, NULL) < 0 || swr_init(e->swr) < 0) {
+        return AVERROR(EINVAL);
+      }
+    }
+  }
+  if (!e->swr) {
+    return av_audio_fifo_write(e->fifo, (void **)fr->extended_data, fr->nb_samples) < 0 ? AVERROR(ENOMEM) : 0;
+  }
+  int out = swr_get_out_samples(e->swr, fr->nb_samples);
+  if (out <= 0) return 0;
+  av_frame_unref(e->cv);
+  e->cv->nb_samples = out;
+  e->cv->format = AV_SAMPLE_FMT_S16;
+  e->cv->sample_rate = EA_OUT_RATE;
+  av_channel_layout_copy(&e->cv->ch_layout, &stereo);
+  if (av_frame_get_buffer(e->cv, 0) < 0) return AVERROR(ENOMEM);
+  int got = swr_convert(e->swr, e->cv->data, out, (const uint8_t **)fr->extended_data, fr->nb_samples);
+  if (got < 0) return got;
+  if (got > 0 && av_audio_fifo_write(e->fifo, (void **)e->cv->data, got) < 0) return AVERROR(ENOMEM);
+  return 0;
+}
+
+static int ea_read_pcm(SbdExtAud *h, short *dst, int maxFrames, double *outPts, volatile int *stop) {
+  EaCtx *e = (EaCtx *)h;
+  if (!e || !e->dec || !dst || maxFrames <= 0) return -1;
+  e->stop = stop;
+
+  while (av_audio_fifo_size(e->fifo) < maxFrames && !e->eof) {
+    if (stop && *stop) return -2;
+
+    /* Drain any frames already queued in the decoder. */
+    int r = avcodec_receive_frame(e->dec, e->fr);
+    if (r == 0) {
+      e->mkvDecodedAny = 1;
+      int pr = ea_push_frame(e, e->fr);
+      av_frame_unref(e->fr);
+      if (pr < 0) return -1;
+      continue;
+    }
+    if (r != AVERROR(EAGAIN)) {
+      if (r == AVERROR_EOF) { e->eof = 1; break; }
+      return -1;
+    }
+
+    /* Fetch the next audio packet. */
+    av_packet_unref(e->pk);
+    int pr;
+    if (e->mkvMode) {
+      pr = ea_mkv_next_audio_pkt(e, e->pk);
+      if (pr == -2) return -2;
+      if (pr == 0) {
+        if (!e->mkvDecodedAny && !e->mkvFallbackTried) {
+          /* Header compression or unexpected Cluster layout: fall back cleanly to libavformat. */
+          e->mkvMode = 0;
+          e->mkvFallbackTried = 1;
+          AVStream *st = e->ic->streams[e->curIdx];
+          int64_t ts = (int64_t)llround(e->lastSeekSec / av_q2d(st->time_base));
+          avcodec_flush_buffers(e->dec);
+          av_seek_frame(e->ic, e->curIdx, ts, AVSEEK_FLAG_BACKWARD);
+          continue;
+        }
+        avcodec_send_packet(e->dec, NULL); continue;
+      }
+      if (pr < 0) {
+        if (!e->mkvDecodedAny && !e->mkvFallbackTried) {
+          e->mkvMode = 0;
+          e->mkvFallbackTried = 1;
+          AVStream *st = e->ic->streams[e->curIdx];
+          int64_t ts = (int64_t)llround(e->lastSeekSec / av_q2d(st->time_base));
+          avcodec_flush_buffers(e->dec);
+          av_seek_frame(e->ic, e->curIdx, ts, AVSEEK_FLAG_BACKWARD);
+          continue;
+        }
+        e->eof = 1; avcodec_send_packet(e->dec, NULL); continue;
+      }
+    } else {
+      for (;;) {
+        if (stop && *stop) return -2;
+        int rr = av_read_frame(e->ic, e->pk);
+        if (rr == AVERROR_EXIT) return (stop && *stop) ? -2 : 0;
+        if (rr < 0) { avcodec_send_packet(e->dec, NULL); pr = 0; break; }
+        if (e->pk->stream_index == e->curIdx) { pr = 1; break; }
+        av_packet_unref(e->pk);
+      }
+      if (pr == 0) continue;
+    }
+
+    if (avcodec_send_packet(e->dec, e->pk) < 0) {
+      av_packet_unref(e->pk);
+      /* Skip damaged audio frame and continue. */
+      continue;
+    }
+    av_packet_unref(e->pk);
+  }
+
+  int avail = av_audio_fifo_size(e->fifo);
+  if (avail <= 0) return 0;
+  int take = avail < maxFrames ? avail : maxFrames;
+  void *ptrs[1] = { dst };
+  int got = av_audio_fifo_read(e->fifo, ptrs, take);
+  if (got <= 0) return 0;
+  if (outPts) *outPts = e->havePts ? (double)e->nextPts / (double)EA_OUT_RATE : 0.0;
+  if (e->havePts) e->nextPts += got;
+  return got;
+}
+
+static int ea_api_v(void) { return SBD_EXTAUD_VERSION; }
+static const sbd_extaud_api EXTAUD_ = { ea_api_v, ea_open, ea_info, ea_select_track, ea_seek, ea_read_pcm, ea_close };
+API const sbd_extaud_api *sbd_extaud_get(void) { return &EXTAUD_; }
+#endif

@@ -38,6 +38,12 @@ PV=""; if [ "${SBD_PREVIEW:-1}" = 1 ]; then COMPONENTS="$COMPONENTS --enable-dec
 # The picture subtitle decoders (PGS, VobSub, DVB), for the app's own drawing of a film's picture subtitles where the
 # TV can't (the owner's ask, 2026-11-30): in every build; SBD_SUBS=0 leaves them out (no picture subtitles of our own).
 SB=""; if [ "${SBD_SUBS:-1}" = 1 ]; then COMPONENTS="$COMPONENTS --enable-decoder=pgssub,dvdsub,dvbsub"; SB="-subs"; fi
+# Cross-source external audio decoders (SBD_EXTAUD=1): decodes audio from another source (AAC, AC3, E-AC3, Opus, Vorbis,
+# FLAC, MP3, MP2, PCM) on top of DTS/TrueHD. Uses prefix-webos-ult when already built.
+EA=""; if [ "${SBD_EXTAUD:-1}" = 1 ]; then
+  COMPONENTS="$COMPONENTS --enable-decoder=aac,ac3,eac3,opus,vorbis,flac,mp3float,mp2float,pcm_s16le --enable-parser=opus,vorbis,flac,mpegaudio"
+  EA="-extaud"
+fi
 COMMON="--disable-autodetect --enable-zlib --disable-shared --enable-static --enable-pic --disable-programs --disable-doc --disable-debug \
   --disable-network --disable-avdevice --disable-avfilter --disable-swscale --disable-postproc --enable-avcodec --enable-avformat \
   --enable-avutil --enable-swresample --disable-iconv"
@@ -97,11 +103,11 @@ echo "libdovi (dolby_vision 3.3.2, MIT, https://github.com/quietvoid/dovi_tool) 
 mkdir -p "$(dirname "$OUT")"
 LIBS="$P/lib/libavformat.a $P/lib/libavcodec.a $P/lib/libswresample.a $P/lib/libavutil.a $DOVI"
 if [ "$TARGET" = webos ]; then
-  echo "{ global: sbd_get;${PV:+ sbd_prev_get;}${SB:+ sbd_sub_get;} local: *; };" > "$TC/exports.map"
-  "$TC/cc" -std=c11 -O2 -fPIC -shared -fvisibility=hidden -D_GNU_SOURCE ${PV:+-DSBD_PREVIEW} ${SB:+-DSBD_SUBS} -I"$P/include" -I"$ROOT/src" -ffile-prefix-map=$W=/ffmpeg -ffile-prefix-map=$HOME=/src -ffile-prefix-map=$ROOT=/app \
+  echo "{ global: sbd_get;${PV:+ sbd_prev_get;}${SB:+ sbd_sub_get;}${EA:+ sbd_extaud_get;} local: *; };" > "$TC/exports.map"
+  "$TC/cc" -std=c11 -O2 -fPIC -shared -fvisibility=hidden -D_GNU_SOURCE ${PV:+-DSBD_PREVIEW} ${SB:+-DSBD_SUBS} ${EA:+-DSBD_EXTAUD} -I"$P/include" -I"$ROOT/src" -ffile-prefix-map=$W=/ffmpeg -ffile-prefix-map=$HOME=/src -ffile-prefix-map=$ROOT=/app \
     "$ROOT/tools/dts/sbdts.c" $LIBS "$SDK/usr/lib/libz.so" "$SDK/lib/libgcc_s.so.1" -Wl,--gc-sections -Wl,-T,"$ROOT/tools/webos-relocs.ld" -Wl,--version-script="$TC/exports.map" -Wl,--strip-all -Wl,-soname,libsbdts.so -lpthread -lm -o "$OUT"
   python3 "$ROOT/tools/relocs-check.py" "$OUT"   # (webOS 3 starts it only with them together)
 else
-  cc -std=c11 -O2 -shared -fvisibility=hidden -D_GNU_SOURCE ${PV:+-DSBD_PREVIEW} ${SB:+-DSBD_SUBS} -I"$P/include" -I"$ROOT/src" "$ROOT/tools/dts/sbdts.c" $LIBS -lz -Wl,-dead_strip -o "$OUT"
+  cc -std=c11 -O2 -shared -fvisibility=hidden -D_GNU_SOURCE ${PV:+-DSBD_PREVIEW} ${SB:+-DSBD_SUBS} ${EA:+-DSBD_EXTAUD} -I"$P/include" -I"$ROOT/src" "$ROOT/tools/dts/sbdts.c" $LIBS -lz -Wl,-dead_strip -o "$OUT"
 fi
 ls -l "$OUT" | awk '{printf "%s  %.1f MB\n", $NF, $5/1048576}'
